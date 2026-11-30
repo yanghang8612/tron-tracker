@@ -160,6 +160,7 @@ func TestParseDuckDBJSONLineAndScript(t *testing.T) {
 		"AS _mysql_db (TYPE MYSQL, READ_ONLY);",
 		"USE _mysql_db;",
 		"SET allowed_directories = [",
+		"SET enable_external_access = false;",
 		"CREATE TEMP VIEW transactions_251130 AS SELECT * FROM read_parquet('/data/tracker/archive/transactions/2025/transactions_251130.parquet');",
 	} {
 		if !strings.Contains(script, want) {

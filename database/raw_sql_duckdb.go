@@ -750,6 +750,7 @@ func (db *RawDB) buildDuckDBScript(query string, archived map[string]models.TxAr
 	b.WriteString("SET allowed_directories = [")
 	b.WriteString(strings.Join(dirs, ", "))
 	b.WriteString("];\n")
+	b.WriteString("SET enable_external_access = false;\n")
 
 	for _, d := range dates {
 		rec := archived[d]

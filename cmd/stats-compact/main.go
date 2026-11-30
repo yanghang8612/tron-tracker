@@ -11,14 +11,27 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"tron-tracker/config"
 	"tron-tracker/database"
-	trackerlog "tron-tracker/log"
 )
+
+func newStdoutLogger() *zap.SugaredLogger {
+	cfg := zap.NewProductionConfig()
+	cfg.Encoding = "console"
+	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+	cfg.OutputPaths = []string{"stdout"}
+	cfg.ErrorOutputPaths = []string{"stderr"}
+	l, err := cfg.Build()
+	if err != nil {
+		return zap.NewExample().Sugar()
+	}
+	return l.Sugar()
+}
 
 // Usage:
 //
@@ -38,8 +51,8 @@ func main() {
 	flag.Parse()
 
 	cfg := config.LoadConfigFrom(*configFlag)
-	trackerlog.Init(&cfg.Log)
-	log := zap.S().Named("[stats-compact]")
+	log := newStdoutLogger().Named("[stats-compact]")
+	defer func() { _ = log.Sync() }()
 
 	tables := make(map[string]bool)
 	for _, part := range strings.Split(*tablesFlag, ",") {

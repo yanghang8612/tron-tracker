@@ -159,10 +159,12 @@ func listDatedTables(ctx context.Context, gdb *gorm.DB, prefix string, dateFilte
 	}
 	var rows []rawRow
 	if err := gdb.WithContext(ctx).Raw(
-		"SELECT table_name, COALESCE(ROUND((data_length + index_length) / 1024 / 1024, 1), 0) AS mb "+
-			"FROM information_schema.tables "+
-			"WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND table_name LIKE ? "+
-			"ORDER BY table_name",
+		"SELECT t.table_name, "+
+			"COALESCE(ROUND(COALESCE(s.file_size, t.data_length + t.index_length) / 1024 / 1024, 1), 0) AS mb "+
+			"FROM information_schema.tables t "+
+			"LEFT JOIN information_schema.innodb_tablespaces s ON s.name = CONCAT(t.table_schema, '/', t.table_name) "+
+			"WHERE t.table_schema = DATABASE() AND t.table_type = 'BASE TABLE' AND t.table_name LIKE ? "+
+			"ORDER BY t.table_name",
 		like,
 	).Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list %s tables: %w", prefix, err)
@@ -197,8 +199,10 @@ func listDatedTables(ctx context.Context, gdb *gorm.DB, prefix string, dateFilte
 func tableSizeMB(ctx context.Context, gdb *gorm.DB, tableName string) float64 {
 	var mb float64
 	_ = gdb.WithContext(ctx).Raw(
-		"SELECT COALESCE(ROUND((data_length + index_length) / 1024 / 1024, 1), 0) "+
-			"FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+		"SELECT COALESCE(ROUND(COALESCE(s.file_size, t.data_length + t.index_length) / 1024 / 1024, 1), 0) "+
+			"FROM information_schema.tables t "+
+			"LEFT JOIN information_schema.innodb_tablespaces s ON s.name = CONCAT(t.table_schema, '/', t.table_name) "+
+			"WHERE t.table_schema = DATABASE() AND t.table_name = ?",
 		tableName,
 	).Scan(&mb).Error
 	return mb
@@ -378,7 +382,9 @@ func compactToStatsTables(ctx context.Context, gdb *gorm.DB, namespace, toCutoff
 					err := conn.Raw("SELECT COUNT(*) FROM `" + t.Name + "` WHERE `address` IS NOT NULL").Scan(&expected).Error
 					return expected, err
 				},
-				nil,
+				func(stage string) error {
+					return conn.Exec("ALTER TABLE `" + stage + "` ENGINE=InnoDB").Error
+				},
 			)
 		}); err != nil {
 			return err
@@ -447,7 +453,7 @@ func rebuildUserTokenTable(
 	if err := conn.Exec("DROP TABLE IF EXISTS `" + stage + "`, `" + oldBackup + "`").Error; err != nil {
 		return err
 	}
-	if err := conn.Exec(CompactUserTokenStatsTableSQL(stage, compressed)).Error; err != nil {
+	if err := conn.Exec(CompactUserTokenStatsTableSQL(stage, false)).Error; err != nil {
 		return fmt.Errorf("create %s: %w", stage, err)
 	}
 	defer func() {
@@ -494,6 +500,14 @@ func rebuildUserTokenTable(
 			}
 			lo = hi + 1
 		}
+	}
+
+	alterSQL := "ALTER TABLE `" + stage + "` ENGINE=InnoDB"
+	if compressed {
+		alterSQL = "ALTER TABLE `" + stage + "` ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8"
+	}
+	if err := conn.Exec(alterSQL).Error; err != nil {
+		return fmt.Errorf("pack %s: %w", stage, err)
 	}
 
 	var stageCount, expectedCount int64
@@ -557,7 +571,7 @@ func compactFromStatsTables(ctx context.Context, gdb *gorm.DB, namespace, hotCut
 		}
 		if err := withCompactDateLock(ctx, gdb, namespace, t.Suffix, opts.Logger, func(conn *gorm.DB) error {
 			return rebuildTableByID(ctx, conn, t.Name, t.SizeMB, opts,
-				func(stage string) string { return CompactFromStatsTableSQL(stage, compressed) },
+				func(stage string) string { return CompactFromStatsTableSQL(stage, false) },
 				func(stage string, lo, hi uint64) string {
 					return fmt.Sprintf(
 						"INSERT INTO `%s` (`address`,`fee`,`energy_total`,`energy_fee`,`energy_usage`,`energy_origin_usage`,"+
@@ -583,9 +597,9 @@ func compactFromStatsTables(ctx context.Context, gdb *gorm.DB, namespace, hotCut
 				},
 				func(stage string) error {
 					if compressed {
-						return nil
+						return conn.Exec("ALTER TABLE `" + stage + "` ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8").Error
 					}
-					return conn.Exec("ALTER TABLE `" + stage + "` ADD INDEX idx_fee_addr (fee)").Error
+					return conn.Exec("ALTER TABLE `" + stage + "` ENGINE=InnoDB, ADD INDEX idx_fee_addr (fee)").Error
 				},
 			)
 		}); err != nil {

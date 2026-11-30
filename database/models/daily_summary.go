@@ -13,7 +13,7 @@ type DailySummaryDay struct {
 // (type 157, result = 1) targeting non-fake exchange charger addresses.
 type DailyCollectEnergyProvider struct {
 	TxDate          string `gorm:"column:tx_date;size:6;primaryKey;autoIncrement:false"`
-	Exchange        string `gorm:"column:exchange;size:64;primaryKey;autoIncrement:false"`
+	Exchange        string `gorm:"column:exchange;size:128;primaryKey;autoIncrement:false"`
 	Provider        string `gorm:"column:provider;size:34;primaryKey;autoIncrement:false"`
 	TxCount         int64  `gorm:"column:tx_count;not null"`
 	DelegatedAmount string `gorm:"column:delegated_amount;type:decimal(65,0);not null"`

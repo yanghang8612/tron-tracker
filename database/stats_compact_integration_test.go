@@ -188,6 +188,24 @@ func TestRunStatsCompactionAndCompatibility(t *testing.T) {
 		t.Fatalf("unsummarized from_stats_260802 should not be compacted when RequireSummary=true")
 	}
 
+	// Verify cold tables use ROW_FORMAT=Compressed while hot table uses Dynamic
+	for _, pair := range []struct {
+		table string
+		want  string
+	}{
+		{"from_stats_261015", "Compressed"},
+		{"user_token_stats_261015", "Compressed"},
+		{"from_stats_261129", "Dynamic"},
+	} {
+		var rowFormat string
+		if err := db.db.Raw("SELECT row_format FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=?", pair.table).Scan(&rowFormat).Error; err != nil {
+			t.Fatal(err)
+		}
+		if rowFormat != pair.want {
+			t.Fatalf("%s row_format = %q, want %q", pair.table, rowFormat, pair.want)
+		}
+	}
+
 	// 3. user_token_stats_261129 filtered to ValidTokens and no id column
 	if got := countTable(t, db, "user_token_stats_261129"); got != 1 {
 		t.Fatalf("user_token_stats_261129 rows = %d, want 1 (spam token filtered)", got)

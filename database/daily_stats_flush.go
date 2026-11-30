@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -290,7 +291,13 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 	}); err != nil {
 		return err
 	}
-	return publishDailyStatsTables(gdb, date)
+	if err := publishDailyStatsTables(gdb, date); err != nil {
+		return err
+	}
+	if err := db.BuildDailySummariesForDate(context.Background(), date); err != nil {
+		db.logger.Errorf("build daily summaries %s: %v", date, err)
+	}
+	return nil
 }
 
 func dropDailyStatsScratchTables(gdb *gorm.DB, date string) error {

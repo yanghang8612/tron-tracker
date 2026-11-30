@@ -38,6 +38,13 @@ func newFlushTestDB(t *testing.T) *RawDB {
 		&models.Charger{},
 		&models.ResourceTransaction{},
 		&models.ResourceTransactionDay{},
+		&models.DailySummaryDay{},
+		&models.DailyCollectEnergyProvider{},
+		&models.DailyTokenAmountBucket{},
+		&models.DailyTypeFeeStat{},
+		&models.DailyAddrActivityStat{},
+		&models.DailyNetworkTotal{},
+		&models.DailyAddressTopN{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

@@ -114,8 +114,32 @@ type TokenAmountBucket struct {
 // excluding them keeps these buckets reconcilable with the existing
 // transfer-distribution statistic.
 func (db *RawDB) GetTokenAmountBucketsByDate(ctx context.Context, date time.Time, tokenAddr string) ([]TokenAmountBucket, error) {
-	table := "transactions_" + date.Format("060102")
+	day := date.Format("060102")
 	buckets := make([]TokenAmountBucket, 0)
+	if db.isDailySummaryComplete(ctx, day) {
+		err := withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
+			rows, err := conn.QueryContext(ctx, `
+				SELECT digit_len, tx_count, fee, stake_energy, CAST(amount AS CHAR)
+				FROM daily_token_amount_buckets
+				WHERE tx_date = ? AND token = ?
+				ORDER BY digit_len ASC`, day, tokenAddr)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var b TokenAmountBucket
+				if err := rows.Scan(&b.DigitLen, &b.TxCount, &b.Fee, &b.StakeEnergy, &b.Amount); err != nil {
+					return err
+				}
+				buckets = append(buckets, b)
+			}
+			return rows.Err()
+		})
+		return buckets, err
+	}
+
+	table := "transactions_" + day
 	query := fmt.Sprintf(`
 		SELECT /*+ MAX_EXECUTION_TIME(%d) */
 		       COALESCE(LENGTH(amount), 0)                               AS digit_len,
@@ -162,8 +186,32 @@ type TypeFeeStat struct {
 // reconcilable with total_statistics. Failed transactions are deliberately
 // kept: their fee is genuinely burned and total_statistics counts them too.
 func (db *RawDB) GetTypeFeeStatsByDate(ctx context.Context, date time.Time) ([]TypeFeeStat, error) {
-	table := "transactions_" + date.Format("060102")
+	day := date.Format("060102")
 	stats := make([]TypeFeeStat, 0)
+	if db.isDailySummaryComplete(ctx, day) {
+		err := withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
+			rows, err := conn.QueryContext(ctx, `
+				SELECT tx_type, tx_count, fee
+				FROM daily_type_fee_stats
+				WHERE tx_date = ?
+				ORDER BY tx_type ASC`, day)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var s TypeFeeStat
+				if err := rows.Scan(&s.Type, &s.TxCount, &s.Fee); err != nil {
+					return err
+				}
+				stats = append(stats, s)
+			}
+			return rows.Err()
+		})
+		return stats, err
+	}
+
+	table := "transactions_" + day
 	// Grouping all types needs fee from each matching transaction row.
 	// Scanning the non-covering type index repeatedly fetches clustered pages;
 	// a primary-key scan reads them once, including on compressed cold tables.
@@ -211,9 +259,23 @@ type AddrActivityStat struct {
 //     raw sun sum (decimal string)
 func (db *RawDB) GetAddrActivityByDate(ctx context.Context, date time.Time) (*AddrActivityStat, error) {
 	day := date.Format("060102")
+	stat := &AddrActivityStat{}
+	if db.isDailySummaryComplete(ctx, day) {
+		err := withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
+			return conn.QueryRowContext(ctx, `
+				SELECT from_addr_count, addr_tx_median, charger_active_count, trx_transfer_count, CAST(trx_amount AS CHAR)
+				FROM daily_addr_activity_stats
+				WHERE tx_date = ?`, day).
+				Scan(&stat.FromAddrCount, &stat.AddrTxMedian, &stat.ChargerActiveCount, &stat.TrxTransferCount, &stat.TrxAmount)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return stat, nil
+	}
+
 	fromStats := "from_stats_" + day
 	txTable := "transactions_" + day
-	stat := &AddrActivityStat{}
 
 	err := withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
 		qCount := fmt.Sprintf(
@@ -235,13 +297,41 @@ func (db *RawDB) GetAddrActivityByDate(ctx context.Context, date time.Time) (*Ad
 			}
 		}
 
-		qCharger := fmt.Sprintf(`
-			SELECT /*+ MAX_EXECUTION_TIME(%d) */ COUNT(DISTINCT f.address)
-			FROM %s f JOIN chargers c ON f.address = c.address
-			WHERE f.address <> 'total' AND (c.is_fake = 0 OR c.is_fake IS NULL)`,
-			dailyStatsQueryTimeoutMS, fromStats)
-		if err := conn.QueryRowContext(ctx, qCharger).Scan(&stat.ChargerActiveCount); err != nil {
-			return err
+		if db.chargerStore != nil {
+			qAddrs := fmt.Sprintf(
+				`SELECT /*+ MAX_EXECUTION_TIME(%d) */ COALESCE(address, '') FROM %s FORCE INDEX (PRIMARY) WHERE address <> 'total'`,
+				dailyStatsQueryTimeoutMS, fromStats)
+			rows, err := conn.QueryContext(ctx, qAddrs)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+
+			const cancelCheckMask = 0xfff
+			var addr string
+			for i := 0; rows.Next(); i++ {
+				if i&cancelCheckMask == 0 && ctx != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := rows.Scan(&addr); err != nil {
+					return err
+				}
+				if _, ok := db.chargerStore.Lookup(addr); ok {
+					stat.ChargerActiveCount++
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		} else {
+			qCharger := fmt.Sprintf(`
+				SELECT /*+ MAX_EXECUTION_TIME(%d) */ COUNT(DISTINCT f.address)
+				FROM %s f JOIN chargers c ON f.address = c.address
+				WHERE f.address <> 'total' AND (c.is_fake = 0 OR c.is_fake IS NULL)`,
+				dailyStatsQueryTimeoutMS, fromStats)
+			if err := conn.QueryRowContext(ctx, qCharger).Scan(&stat.ChargerActiveCount); err != nil {
+				return err
+			}
 		}
 
 		// result = 1: failed transfers move no TRX, so counting them would
@@ -359,7 +449,32 @@ func (a *collectEnergyProviderAggregator) results() []CollectEnergyProvider {
 // a sequential primary-key scan and resolves chargers in memory, avoiding
 // millions of random lookups against the ~47M-row chargers table.
 func (db *RawDB) GetCollectEnergyProvidersByDate(ctx context.Context, date time.Time) ([]CollectEnergyProvider, error) {
-	table := "transactions_" + date.Format("060102")
+	day := date.Format("060102")
+	if db.isDailySummaryComplete(ctx, day) {
+		providers := make([]CollectEnergyProvider, 0)
+		err := withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
+			rows, err := conn.QueryContext(ctx, `
+				SELECT exchange, provider, tx_count, CAST(delegated_amount AS CHAR)
+				FROM daily_collect_energy_providers
+				WHERE tx_date = ?
+				ORDER BY exchange ASC, delegated_amount DESC, provider ASC`, day)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var p CollectEnergyProvider
+				if err := rows.Scan(&p.Exchange, &p.Provider, &p.TxCount, &p.DelegatedAmount); err != nil {
+					return err
+				}
+				providers = append(providers, p)
+			}
+			return rows.Err()
+		})
+		return providers, err
+	}
+
+	table := "transactions_" + day
 	if db.chargerStore != nil {
 		agg := newCollectEnergyProviderAggregator(db.chargerStore.Lookup)
 		query := fmt.Sprintf(`

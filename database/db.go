@@ -2,6 +2,8 @@ package database
 
 import (
 	"bufio"
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
@@ -145,6 +147,23 @@ func New(cfg *config.DBConfig) *RawDB {
 	// historical ranges. The completion table keeps reads on canonical daily
 	// tables until each date is safely projected.
 	dbErr = db.AutoMigrate(&models.ResourceTransaction{}, &models.ResourceTransactionDay{})
+	if dbErr != nil {
+		panic(dbErr)
+	}
+
+	// Compact daily summary read models for /daily_stats, /top_addrs, and
+	// /top_users. Populated automatically by flushDailyStats; cmd/summary-backfill
+	// handles historical ranges. Reads fall back to canonical tables until a
+	// date is marked complete in daily_summary_days.
+	dbErr = db.AutoMigrate(
+		&models.DailySummaryDay{},
+		&models.DailyCollectEnergyProvider{},
+		&models.DailyTokenAmountBucket{},
+		&models.DailyTypeFeeStat{},
+		&models.DailyAddrActivityStat{},
+		&models.DailyNetworkTotal{},
+		&models.DailyAddressTopN{},
+	)
 	if dbErr != nil {
 		panic(dbErr)
 	}
@@ -495,38 +514,44 @@ func (db *RawDB) RawSQLQuery(sql string) ([]string, error) {
 	return messages, nil
 }
 
-func (db *RawDB) RawSQLQueryJSON(sql string, limit int) (cols []string, rows [][]interface{}, truncated bool, err error) {
-	sqlRows, err := db.db.Raw(sql).Rows()
-	if err != nil {
-		return nil, nil, false, err
-	}
-	defer sqlRows.Close()
-
-	cols, err = sqlRows.Columns()
-	if err != nil {
-		return nil, nil, false, err
-	}
-
+func (db *RawDB) RawSQLQueryJSON(ctx context.Context, query string, limit int) (cols []string, rows [][]interface{}, truncated bool, err error) {
 	rows = make([][]interface{}, 0)
-	for sqlRows.Next() {
-		if limit > 0 && len(rows) >= limit {
-			truncated = true
-			break
+	err = withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
+		sqlRows, err := conn.QueryContext(ctx, query)
+		if err != nil {
+			return err
 		}
-		vals := make([]interface{}, len(cols))
-		ptrs := make([]interface{}, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
+		defer sqlRows.Close()
+
+		cols, err = sqlRows.Columns()
+		if err != nil {
+			return err
 		}
-		if err = sqlRows.Scan(ptrs...); err != nil {
-			return cols, rows, truncated, err
-		}
-		for i, v := range vals {
-			if b, ok := v.([]byte); ok {
-				vals[i] = string(b)
+
+		for sqlRows.Next() {
+			if limit > 0 && len(rows) >= limit {
+				truncated = true
+				break
 			}
+			vals := make([]interface{}, len(cols))
+			ptrs := make([]interface{}, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := sqlRows.Scan(ptrs...); err != nil {
+				return err
+			}
+			for i, v := range vals {
+				if b, ok := v.([]byte); ok {
+					vals[i] = string(b)
+				}
+			}
+			rows = append(rows, vals)
 		}
-		rows = append(rows, vals)
+		return sqlRows.Err()
+	})
+	if err != nil {
+		return cols, rows, truncated, err
 	}
 	return cols, rows, truncated, nil
 }
@@ -809,17 +834,56 @@ func whitelistTransferMetric(metric string) string {
 	}
 }
 
+func setUserStatMetric(s *models.UserStatistic, metric string, val int64) {
+	switch metric {
+	case "fee":
+		s.Fee = val
+	case "energy_total":
+		s.EnergyTotal = val
+	case "tx_total":
+		s.TxTotal = val
+	case "trx_total":
+		s.TRXTotal = val
+	case "small_trx_total":
+		s.SmallTRXTotal = val
+	case "trc10_total":
+		s.TRC10Total = val
+	case "usdt_total":
+		s.USDTTotal = val
+	case "delegate_total":
+		s.DelegateTotal = val
+	case "stake_total":
+		s.StakeTotal = val
+	case "vote_total":
+		s.VoteTotal = val
+	}
+}
+
+func networkTotalMetric(t *models.DailyNetworkTotal, metric string) int64 {
+	switch metric {
+	case "fee":
+		return t.Fee
+	case "energy_total":
+		return t.EnergyTotal
+	case "tx_total":
+		return t.TxTotal
+	case "trx_total":
+		return t.TRXTotal
+	case "small_trx_total":
+		return t.SmallTRXTotal
+	case "trc10_total":
+		return t.TRC10Total
+	case "usdt_total":
+		return t.USDTTotal
+	default:
+		return 0
+	}
+}
+
 // GetTopTransferStatsByDateDays returns the addresses that rank top-n by metric
 // in the from_stats_/to_stats_ tables over [date, date+days), merged across the
-// window. Each day is a DB-side ORDER BY ... LIMIT (not a full-table scan), run
-// concurrently so wall-clock is ~one day not their sum.
-//
-// The per-day pool is over-fetched to n*10 (min 1000): the merge of per-day
-// top-k's only drops an address that stays below the daily cutoff every single
-// day yet sums into the window top-n, which a 10x-wider pool makes negligible.
-// Measured via /q against the exact top-50 on 7 days of ~2M-row tables: n*10
-// matched 100% vs 92% for a tight LIMIT n. The wider LIMIT ~doubles per-day
-// filesort but stays a few seconds under concurrency — a good trade for exactness.
+// window. Finalized days in daily_summary_days are served from daily_address_top_n;
+// remaining days use bounded per-day ORDER BY ... LIMIT scans under concurrency.
 func (db *RawDB) GetTopTransferStatsByDateDays(date time.Time, days int, direction, metric string, n int) []*models.UserStatistic {
 	if days < 1 || n < 1 {
 		return nil
@@ -834,32 +898,73 @@ func (db *RawDB) GetTopTransferStatsByDateDays(date time.Time, days int, directi
 		candidateK = 1000
 	}
 
-	const concurrency = 16
-	perDay := make([][]*models.UserStatistic, days)
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
+	dates := make([]string, days)
 	for i := 0; i < days; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			queryDate := date.AddDate(0, 0, i).Format("060102")
-			var dayStats []*models.UserStatistic
-			db.db.Table(prefix+queryDate).Where("address <> ?", "total").Order(metric + " DESC").Limit(candidateK).Find(&dayStats)
-			perDay[i] = dayStats
-		}(i)
+		dates[i] = date.AddDate(0, 0, i).Format("060102")
 	}
-	wg.Wait()
 
 	resultMap := make(map[string]*models.UserStatistic)
-	for _, dayStats := range perDay {
-		for _, s := range dayStats {
-			if existing, ok := resultMap[s.Address]; ok {
-				existing.Merge(s)
+	var fallbackDates []string
+	if candidateK <= DailyTopNLimit {
+		completed := db.completedDailySummaryDays(context.Background(), dates)
+		var doneDates []string
+		for _, d := range dates {
+			if completed[d] {
+				doneDates = append(doneDates, d)
 			} else {
-				resultMap[s.Address] = s
+				fallbackDates = append(fallbackDates, d)
+			}
+		}
+		if len(doneDates) > 0 {
+			var topRows []models.DailyAddressTopN
+			if err := db.db.Where("tx_date IN ? AND direction = ? AND metric = ? AND rank_num <= ?",
+				doneDates, direction, metric, candidateK).
+				Find(&topRows).Error; err != nil {
+				db.logger.Errorf("read daily_address_top_n (%s/%s): %v", direction, metric, err)
+				fallbackDates = dates
+				clear(resultMap)
+			} else {
+				for _, r := range topRows {
+					s := &models.UserStatistic{Address: r.Address}
+					setUserStatMetric(s, metric, r.Value)
+					if existing, ok := resultMap[r.Address]; ok {
+						existing.Merge(s)
+					} else {
+						resultMap[r.Address] = s
+					}
+				}
+			}
+		}
+	} else {
+		fallbackDates = dates
+	}
+
+	if len(fallbackDates) > 0 {
+		const concurrency = 16
+		perDay := make([][]*models.UserStatistic, len(fallbackDates))
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for i, queryDate := range fallbackDates {
+			wg.Add(1)
+			go func(i int, queryDate string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				var dayStats []*models.UserStatistic
+				db.db.Table(prefix+queryDate).Where("address <> ?", "total").Order(metric + " DESC").Limit(candidateK).Find(&dayStats)
+				perDay[i] = dayStats
+			}(i, queryDate)
+		}
+		wg.Wait()
+
+		for _, dayStats := range perDay {
+			for _, s := range dayStats {
+				if existing, ok := resultMap[s.Address]; ok {
+					existing.Merge(s)
+				} else {
+					resultMap[s.Address] = s
+				}
 			}
 		}
 	}
@@ -872,9 +977,8 @@ func (db *RawDB) GetTopTransferStatsByDateDays(date time.Time, days int, directi
 }
 
 // GetTransferTotalByDateDays returns the exact network-wide metric total over the
-// window — the concentration denominator. from_stats_ carries a 'total' summary
-// row read in O(1); to_stats_ has none, so its address rows are SUMmed. Days run
-// concurrently.
+// window — the concentration denominator. Finalized days read daily_network_totals
+// in one batch; unbackfilled days read from_stats_ 'total' or SUM(to_stats_).
 func (db *RawDB) GetTransferTotalByDateDays(date time.Time, days int, direction, metric string) int64 {
 	if days < 1 {
 		return 0
@@ -882,36 +986,64 @@ func (db *RawDB) GetTransferTotalByDateDays(date time.Time, days int, direction,
 	metric = whitelistTransferMetric(metric)
 	isTo := direction == "to"
 
-	const concurrency = 16
-	perDay := make([]int64, days)
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
+	dates := make([]string, days)
 	for i := 0; i < days; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			queryDate := date.AddDate(0, 0, i).Format("060102")
-			if isTo {
-				var v int64
-				db.db.Table("to_stats_"+queryDate).Where("address <> ?", "total").
-					Select("COALESCE(SUM(" + metric + "), 0)").Scan(&v)
-				perDay[i] = v
-			} else {
-				var row models.UserStatistic
-				db.db.Table("from_stats_"+queryDate).Where("address = ?", "total").Limit(1).Find(&row)
-				v, _ := row.Metric(metric)
-				perDay[i] = v
-			}
-		}(i)
+		dates[i] = date.AddDate(0, 0, i).Format("060102")
 	}
-	wg.Wait()
 
 	var total int64
-	for _, v := range perDay {
-		total += v
+	var fallbackDates []string
+	completed := db.completedDailySummaryDays(context.Background(), dates)
+	var doneDates []string
+	for _, d := range dates {
+		if completed[d] {
+			doneDates = append(doneDates, d)
+		} else {
+			fallbackDates = append(fallbackDates, d)
+		}
+	}
+	if len(doneDates) > 0 {
+		var rows []models.DailyNetworkTotal
+		if err := db.db.Where("tx_date IN ? AND direction = ?", doneDates, direction).Find(&rows).Error; err != nil {
+			db.logger.Errorf("read daily_network_totals (%s): %v", direction, err)
+			fallbackDates = dates
+		} else {
+			for i := range rows {
+				total += networkTotalMetric(&rows[i], metric)
+			}
+		}
+	}
+
+	if len(fallbackDates) > 0 {
+		const concurrency = 16
+		perDay := make([]int64, len(fallbackDates))
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for i, queryDate := range fallbackDates {
+			wg.Add(1)
+			go func(i int, queryDate string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				if isTo {
+					var v int64
+					db.db.Table("to_stats_"+queryDate).Where("address <> ?", "total").
+						Select("COALESCE(SUM(" + metric + "), 0)").Scan(&v)
+					perDay[i] = v
+				} else {
+					var row models.UserStatistic
+					db.db.Table("from_stats_"+queryDate).Where("address = ?", "total").Limit(1).Find(&row)
+					v, _ := row.Metric(metric)
+					perDay[i] = v
+				}
+			}(i, queryDate)
+		}
+		wg.Wait()
+
+		for _, v := range perDay {
+			total += v
+		}
 	}
 	return total
 }
@@ -964,6 +1096,9 @@ func (db *RawDB) GetFromStatisticByDateUserDays(date time.Time, user string, day
 
 func (db *RawDB) GetTopNFromStatisticByDateDays(date time.Time, days, n int, orderByField string) map[string]*models.UserStatistic {
 	resultMap := make(map[string]*models.UserStatistic)
+	if days < 1 || n < 1 {
+		return resultMap
+	}
 
 	// Whitelist the order column — orderByField is concatenated directly into
 	// ORDER BY, so an arbitrary query value would be a SQL injection vector.
@@ -973,9 +1108,48 @@ func (db *RawDB) GetTopNFromStatisticByDateDays(date time.Time, days, n int, ord
 		orderByField = "fee"
 	}
 
+	dates := make([]string, days)
 	for i := 0; i < days; i++ {
-		queryDate := date.AddDate(0, 0, i).Format("060102")
+		dates[i] = date.AddDate(0, 0, i).Format("060102")
+	}
 
+	var fallbackDates []string
+	if n <= DailyTopNLimit {
+		fetchK := min(DailyTopNLimit, max(n*10, n))
+		completed := db.completedDailySummaryDays(context.Background(), dates)
+		var doneDates []string
+		for _, d := range dates {
+			if completed[d] {
+				doneDates = append(doneDates, d)
+			} else {
+				fallbackDates = append(fallbackDates, d)
+			}
+		}
+		if len(doneDates) > 0 {
+			var topRows []models.DailyAddressTopN
+			if err := db.db.Where("tx_date IN ? AND direction = 'from' AND metric = ? AND rank_num <= ?",
+				doneDates, orderByField, fetchK).
+				Find(&topRows).Error; err != nil {
+				db.logger.Errorf("read daily_address_top_n (from/%s): %v", orderByField, err)
+				fallbackDates = dates
+				clear(resultMap)
+			} else {
+				for _, r := range topRows {
+					s := &models.UserStatistic{Address: r.Address}
+					setUserStatMetric(s, orderByField, r.Value)
+					if existing, ok := resultMap[r.Address]; ok {
+						existing.Merge(s)
+					} else {
+						resultMap[r.Address] = s
+					}
+				}
+			}
+		}
+	} else {
+		fallbackDates = dates
+	}
+
+	for _, queryDate := range fallbackDates {
 		dayStats := make([]*models.UserStatistic, 0)
 		db.db.Table("from_stats_"+queryDate).Where("address <> ?", "total").Order(orderByField + " DESC").Limit(n).Find(&dayStats)
 
@@ -2966,10 +3140,14 @@ func (db *RawDB) dropTxMethodIndexes() {
 	}
 }
 
+func shouldDropDelegateAmountIndex(suffix, cutoff string, finalized bool) bool {
+	return suffix < cutoff || finalized
+}
+
 // rollDelegateAmountIndexes keeps idx_type_amount_num only on transactions tables
-// whose YYMMDD suffix is >= cutoff: it drops the index from older tables and
-// creates it on in-window tables that lack it (self-heal; new tables already get
-// it at creation time via SaveTransactions).
+// whose YYMMDD suffix is >= cutoff AND not yet projected into resource_transactions:
+// it drops the index from older or finalized tables, and creates it on unfinalized
+// in-window tables that lack it (self-heal; new tables get it via SaveTransactions).
 func (db *RawDB) rollDelegateAmountIndexes(cutoff string) {
 	have := make(map[string]bool)
 	var withIdx []string
@@ -2993,12 +3171,19 @@ func (db *RawDB) rollDelegateAmountIndexes(cutoff string) {
 		db.logger.Errorf("list tx tables: %v", err)
 		return
 	}
+	suffixes := make([]string, 0, len(all))
 	for _, t := range all {
 		suffix := strings.TrimPrefix(t, "transactions_")
 		if _, err := time.Parse("060102", suffix); err != nil {
 			continue
 		}
-		if suffix < cutoff {
+		suffixes = append(suffixes, suffix)
+	}
+	finalized := db.completedResourceTransactionDays(suffixes)
+
+	for _, suffix := range suffixes {
+		t := "transactions_" + suffix
+		if shouldDropDelegateAmountIndex(suffix, cutoff, finalized[suffix]) {
 			if have[t] {
 				db.dropIndex(t, txAmountIndexName)
 			}

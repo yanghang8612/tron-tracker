@@ -2150,7 +2150,7 @@ func (s *Server) rawSQL(c *gin.Context) {
 		return
 	}
 
-	cols, rows, truncated, err := s.db.RawSQLQueryJSON(sql, limit)
+	cols, rows, truncated, err := s.db.RawSQLQueryJSON(c.Request.Context(), sql, limit)
 	if err != nil {
 		c.JSON(200, gin.H{"code": 500, "error": err.Error()})
 		return

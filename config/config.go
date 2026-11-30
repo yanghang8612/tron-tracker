@@ -61,13 +61,16 @@ type DeFiConfig struct {
 }
 
 type DBConfig struct {
-	Host        string     `toml:"host"`
-	DB          string     `toml:"db"`
-	User        string     `toml:"user"`
-	Password    string     `toml:"password"`
-	StartDate   string     `toml:"start_date"`
-	StartNum    int        `toml:"start_num"`
-	ValidTokens [][]string `toml:"valid_tokens"`
+	Host               string     `toml:"host"`
+	DB                 string     `toml:"db"`
+	User               string     `toml:"user"`
+	Password           string     `toml:"password"`
+	StartDate          string     `toml:"start_date"`
+	StartNum           int        `toml:"start_num"`
+	ValidTokens        [][]string `toml:"valid_tokens"`
+	TxArchiveDir       string     `toml:"tx_archive_dir"`
+	DuckDBBin          string     `toml:"duckdb_bin"`
+	DuckDBExtensionDir string     `toml:"duckdb_extension_dir"`
 }
 
 type Config struct {

@@ -121,3 +121,35 @@ func CompactChargerBackupsTableSQL(tableName string) string {
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
 		tableName)
 }
+
+// CompactTransactionsTableSQL builds the CREATE TABLE DDL for new hot
+// transactions_YYMMDD tables with tight non-null column types while preserving
+// all 20 column names, PRIMARY KEY (id), KEY (type), and utf8mb4_0900_ai_ci
+// collation for 100% /q SQL compatibility.
+func CompactTransactionsTableSQL(tableName string) string {
+	return fmt.Sprintf("CREATE TABLE `%s` (\n"+
+		"  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n"+
+		"  `height` int unsigned NOT NULL DEFAULT '0',\n"+
+		"  `index` smallint unsigned NOT NULL DEFAULT '0',\n"+
+		"  `type` tinyint unsigned NOT NULL DEFAULT '0',\n"+
+		"  `name` varchar(34) NOT NULL DEFAULT '',\n"+
+		"  `owner_addr` varchar(34) NOT NULL DEFAULT '',\n"+
+		"  `from_addr` varchar(34) NOT NULL DEFAULT '',\n"+
+		"  `to_addr` varchar(34) NOT NULL DEFAULT '',\n"+
+		"  `amount` varchar(80) NOT NULL DEFAULT '0',\n"+
+		"  `fee` bigint NOT NULL DEFAULT '0',\n"+
+		"  `energy_total` bigint NOT NULL DEFAULT '0',\n"+
+		"  `energy_fee` bigint NOT NULL DEFAULT '0',\n"+
+		"  `energy_usage` bigint NOT NULL DEFAULT '0',\n"+
+		"  `energy_origin_usage` bigint NOT NULL DEFAULT '0',\n"+
+		"  `net_usage` bigint NOT NULL DEFAULT '0',\n"+
+		"  `net_fee` bigint NOT NULL DEFAULT '0',\n"+
+		"  `result` tinyint unsigned NOT NULL DEFAULT '0',\n"+
+		"  `sig_count` tinyint unsigned NOT NULL DEFAULT '0',\n"+
+		"  `method` varchar(8) NOT NULL DEFAULT '',\n"+
+		"  `with_memo` tinyint(1) NOT NULL DEFAULT '0',\n"+
+		"  PRIMARY KEY (`id`),\n"+
+		"  KEY `idx_%s_type` (`type`)\n"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+		tableName, tableName)
+}

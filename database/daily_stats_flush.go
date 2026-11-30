@@ -180,6 +180,7 @@ func (db *RawDB) flushDailyStats(date string) error {
 	}
 	db.reconcileTxIndexes(txIndexRetainDays)
 	db.reconcileStatsIndexes(statsIndexRetainDays)
+	db.reconcileTxCompression(txDynamicRetainDays, txHotRetainDays, 1)
 	db.logger.Infof("Flushed daily stats for [%s]", date)
 	return nil
 }

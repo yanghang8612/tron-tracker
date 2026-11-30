@@ -31,6 +31,7 @@ const USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 
 type RawDB struct {
 	db                 *gorm.DB
+	cfg                config.DBConfig
 	exchangeMu         sync.Mutex
 	exchanges          map[string]*models.Exchange
 	exchangesUpdatedAt time.Time
@@ -164,6 +165,7 @@ func New(cfg *config.DBConfig) *RawDB {
 		&models.DailyNetworkTotal{},
 		&models.DailyAddressTopN{},
 		&models.DailyTotalStatistic{},
+		&models.TxArchiveDay{},
 	)
 	if dbErr != nil {
 		panic(dbErr)
@@ -208,6 +210,7 @@ func New(cfg *config.DBConfig) *RawDB {
 
 	rawDB := &RawDB{
 		db:          db,
+		cfg:         *cfg,
 		exchanges:   make(map[string]*models.Exchange),
 		validTokens: validTokens,
 
@@ -522,6 +525,20 @@ func (db *RawDB) RawSQLQuery(sql string) ([]string, error) {
 
 func (db *RawDB) RawSQLQueryJSON(ctx context.Context, query string, limit int) (cols []string, rows [][]interface{}, truncated bool, err error) {
 	rows = make([][]interface{}, 0)
+	if txDates := extractTxTableDates(query); len(txDates) > 0 && db.db != nil {
+		if inMySQL, archived, lookupErr := db.lookupTxTableStates(ctx, txDates); lookupErr == nil && len(archived) > 0 {
+			allResolved := true
+			for _, d := range txDates {
+				if !inMySQL[d] && archived[d].TxDate == "" {
+					allResolved = false
+					break
+				}
+			}
+			if allResolved {
+				return db.rawSQLQueryDuckDB(ctx, query, limit, archived)
+			}
+		}
+	}
 	err = withCancelableConn(ctx, db.db, func(conn *sql.Conn) error {
 		sqlRows, err := conn.QueryContext(ctx, query)
 		if err != nil {
@@ -590,19 +607,40 @@ func (db *RawDB) TraverseTransactions(date string, batchSize int, handler func(*
 }
 
 func (db *RawDB) GetBlockCntByDateDays(date time.Time, days int) int {
+	if days <= 0 {
+		return 0
+	}
 	type Record struct {
 		ID     uint
 		Height uint
 	}
 
-	var blockCnt uint
+	dates := make([]string, days)
 	for i := 0; i < days; i++ {
-		queryDate := date.AddDate(0, 0, i)
+		dates[i] = date.AddDate(0, 0, i).Format("060102")
+	}
+
+	archived := make(map[string]models.TxArchiveDay)
+	var archivedRows []models.TxArchiveDay
+	if err := db.db.Where("tx_date IN ?", dates).Find(&archivedRows).Error; err == nil {
+		for _, row := range archivedRows {
+			archived[row.TxDate] = row
+		}
+	}
+
+	var blockCnt uint
+	for _, queryDate := range dates {
+		if rec, ok := archived[queryDate]; ok {
+			if rec.RowCount > 0 && rec.MaxHeight >= rec.MinHeight {
+				blockCnt += uint(rec.MaxHeight - rec.MinHeight + 1)
+			}
+			continue
+		}
 
 		var first, last Record
 
-		db.db.Table("transactions_" + queryDate.Format("060102")).Order("id ASC").First(&first)
-		db.db.Table("transactions_" + queryDate.Format("060102")).Order("id DESC").First(&last)
+		db.db.Table("transactions_" + queryDate).Order("id ASC").First(&first)
+		db.db.Table("transactions_" + queryDate).Order("id DESC").First(&last)
 
 		blockCnt += last.Height - first.Height + 1
 	}
@@ -1998,7 +2036,7 @@ func (db *RawDB) SaveTransactions(transactions []*models.Transaction) error {
 	}
 
 	dbName := "transactions_" + db.trackingDate
-	if db.createTableIfNotExist(dbName, models.Transaction{}) {
+	if db.createTxTableIfNotExist(dbName) {
 		db.ensureIndex(dbName, txAmountIndexName, txAmountIndexCols)
 	}
 
@@ -2058,17 +2096,21 @@ func (db *RawDB) BackfillResourceTransactions(start time.Time, days int) error {
 }
 
 func (db *RawDB) backfillResourceTransactionsForDate(date string) error {
+	return backfillResourceTransactionsForDateDB(db.db, db.logger, date)
+}
+
+func backfillResourceTransactionsForDateDB(gdb *gorm.DB, log *zap.SugaredLogger, date string) error {
 	if _, err := time.Parse("060102", date); err != nil {
 		return fmt.Errorf("invalid resource backfill date %q: %w", date, err)
 	}
 	table := "transactions_" + date
-	hasSource := db.db.Migrator().HasTable(table)
+	hasSource := gdb.Migrator().HasTable(table)
 
-	return db.db.Transaction(func(tx *gorm.DB) error {
+	return gdb.Transaction(func(tx *gorm.DB) error {
 		// Rebuild, rather than append, so rerunning this command also compacts dates
 		// produced by the original all-resource implementation.
 		if err := tx.Where("tx_date = ?", date).Delete(&models.ResourceTransaction{}).Error; err != nil {
-			return fmt.Errorf("clear resource transactions for %s: %w", date, err)
+			return fmt.Errorf("clear resource transactions for %s: %w", date, resultErrorOrErr(err))
 		}
 
 		var copied int64
@@ -2100,7 +2142,9 @@ func (db *RawDB) backfillResourceTransactionsForDate(date string) error {
 				}
 				copied += result.RowsAffected
 			}
-			db.logger.Infof("Backfilled [%d] compact resource transactions for [%s]", copied, date)
+			if log != nil {
+				log.Infof("Backfilled [%d] compact resource transactions for [%s]", copied, date)
+			}
 		}
 
 		// A finalized missing source table is a legitimate empty/gap day. Mark it
@@ -2114,6 +2158,8 @@ func (db *RawDB) backfillResourceTransactionsForDate(date string) error {
 		return nil
 	})
 }
+
+func resultErrorOrErr(err error) error { return err }
 
 func (db *RawDB) SaveMarketPairRule(rule *models.Rule) {
 	result := db.db.Save(rule)
@@ -3097,6 +3143,25 @@ func (db *RawDB) createTableIfNotExist(tableName string, model interface{}) bool
 	return false
 }
 
+// createTxTableIfNotExist creates a compact daily transactions_YYMMDD table
+// when it does not yet exist, preserving column names and collation without
+// running GORM AutoMigrate against legacy tables.
+func (db *RawDB) createTxTableIfNotExist(tableName string) bool {
+	db.tableLock.Lock()
+	defer db.tableLock.Unlock()
+
+	if ok, _ := db.isTableMigrated[tableName]; ok {
+		return false
+	}
+	if !db.db.Migrator().HasTable(tableName) {
+		if err := db.db.Exec(CompactTransactionsTableSQL(tableName)).Error; err != nil {
+			panic(err)
+		}
+	}
+	db.isTableMigrated[tableName] = true
+	return true
+}
+
 // ensureIndex creates indexName on (cols) for tableName if missing.
 // cols is a raw column list, e.g. "fee, address".
 func (db *RawDB) ensureIndex(tableName, indexName, cols string) {
@@ -3246,7 +3311,15 @@ func (db *RawDB) rollDelegateAmountIndexes(cutoff string) {
 	}
 }
 
-const statsIndexRetainDays = 30
+const (
+	statsIndexRetainDays = 30
+	txDynamicRetainDays  = 14
+	txHotRetainDays      = 60
+)
+
+func (db *RawDB) reconcileTxCompression(dynamicDays, hotDays, maxTables int) {
+	_, _ = reconcileTxCompressionDB(context.Background(), db.db, db.logger, dynamicDays, hotDays, db.trackingDate, maxTables, 0)
+}
 
 func shouldDropFromStatsIndex(indexName, suffix, cutoff string, summaryDone bool) bool {
 	switch indexName {

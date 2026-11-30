@@ -92,10 +92,13 @@ func (ts *TransferStats) Merge(other *TransferStats) {
 }
 
 func (ts *TransferStats) isMarked(length int) bool {
-	return (ts.vals[0] & (1 << length)) != 0
+	return len(ts.vals) > 0 && (ts.vals[0]&(1<<length)) != 0
 }
 
 func (ts *TransferStats) mark(length int) {
+	if len(ts.vals) == 0 {
+		ts.vals = []uint{0}
+	}
 	ts.vals[0] |= 1 << length
 	index := ts.index(length)
 	ts.vals = slices.Insert(ts.vals, index, 0)

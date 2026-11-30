@@ -174,3 +174,31 @@ func TestShouldDropDelegateAmountIndex(t *testing.T) {
 		t.Fatal("unfinalized inside cutoff must be kept")
 	}
 }
+
+func TestAddUserStatMetricAndMerge(t *testing.T) {
+	resultMap := make(map[string]*models.UserStatistic)
+	rows := []models.DailyAddressTopN{
+		{TxDate: "261123", Address: "TAddr1", Metric: "fee", Value: 100},
+		{TxDate: "261124", Address: "TAddr1", Metric: "fee", Value: 250},
+		{TxDate: "261125", Address: "TAddr2", Metric: "fee", Value: 50},
+	}
+	for _, r := range rows {
+		existing, ok := resultMap[r.Address]
+		if !ok {
+			existing = models.NewUserStatistic(r.Address)
+			resultMap[r.Address] = existing
+		}
+		addUserStatMetric(existing, r.Metric, r.Value)
+	}
+	// Merging a fallback day row into an accumulated summary row must not panic.
+	fallback := models.NewUserStatistic("TAddr1")
+	fallback.Fee = 40
+	resultMap["TAddr1"].Merge(fallback)
+
+	if resultMap["TAddr1"].Fee != 390 {
+		t.Fatalf("TAddr1 fee=%d, want 390", resultMap["TAddr1"].Fee)
+	}
+	if resultMap["TAddr2"].Fee != 50 {
+		t.Fatalf("TAddr2 fee=%d, want 50", resultMap["TAddr2"].Fee)
+	}
+}

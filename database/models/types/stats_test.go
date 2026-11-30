@@ -59,3 +59,20 @@ func TestTransferStatsDoesNotGrowForUnrepresentableLength(t *testing.T) {
 		t.Fatalf("unexpected counters: %v", stats.vals)
 	}
 }
+
+func TestTransferStatsMergeZeroValueSafe(t *testing.T) {
+	var zero1, zero2 TransferStats
+	zero1.Merge(&zero2)
+
+	nonEmpty := NewTransferStats()
+	nonEmpty.Add(4, 5)
+	zero1.Merge(&nonEmpty)
+	if zero1.Get(4) != 5 {
+		t.Fatalf("got %d, want 5", zero1.Get(4))
+	}
+
+	nonEmpty.Merge(&zero2)
+	if nonEmpty.Get(4) != 5 {
+		t.Fatalf("got %d, want 5", nonEmpty.Get(4))
+	}
+}

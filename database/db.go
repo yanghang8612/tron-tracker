@@ -834,28 +834,28 @@ func whitelistTransferMetric(metric string) string {
 	}
 }
 
-func setUserStatMetric(s *models.UserStatistic, metric string, val int64) {
+func addUserStatMetric(s *models.UserStatistic, metric string, val int64) {
 	switch metric {
 	case "fee":
-		s.Fee = val
+		s.Fee += val
 	case "energy_total":
-		s.EnergyTotal = val
+		s.EnergyTotal += val
 	case "tx_total":
-		s.TxTotal = val
+		s.TxTotal += val
 	case "trx_total":
-		s.TRXTotal = val
+		s.TRXTotal += val
 	case "small_trx_total":
-		s.SmallTRXTotal = val
+		s.SmallTRXTotal += val
 	case "trc10_total":
-		s.TRC10Total = val
+		s.TRC10Total += val
 	case "usdt_total":
-		s.USDTTotal = val
+		s.USDTTotal += val
 	case "delegate_total":
-		s.DelegateTotal = val
+		s.DelegateTotal += val
 	case "stake_total":
-		s.StakeTotal = val
+		s.StakeTotal += val
 	case "vote_total":
-		s.VoteTotal = val
+		s.VoteTotal += val
 	}
 }
 
@@ -925,13 +925,12 @@ func (db *RawDB) GetTopTransferStatsByDateDays(date time.Time, days int, directi
 				clear(resultMap)
 			} else {
 				for _, r := range topRows {
-					s := &models.UserStatistic{Address: r.Address}
-					setUserStatMetric(s, metric, r.Value)
-					if existing, ok := resultMap[r.Address]; ok {
-						existing.Merge(s)
-					} else {
-						resultMap[r.Address] = s
+					existing, ok := resultMap[r.Address]
+					if !ok {
+						existing = models.NewUserStatistic(r.Address)
+						resultMap[r.Address] = existing
 					}
+					addUserStatMetric(existing, metric, r.Value)
 				}
 			}
 		}
@@ -1135,13 +1134,12 @@ func (db *RawDB) GetTopNFromStatisticByDateDays(date time.Time, days, n int, ord
 				clear(resultMap)
 			} else {
 				for _, r := range topRows {
-					s := &models.UserStatistic{Address: r.Address}
-					setUserStatMetric(s, orderByField, r.Value)
-					if existing, ok := resultMap[r.Address]; ok {
-						existing.Merge(s)
-					} else {
-						resultMap[r.Address] = s
+					existing, ok := resultMap[r.Address]
+					if !ok {
+						existing = models.NewUserStatistic(r.Address)
+						resultMap[r.Address] = existing
 					}
+					addUserStatMetric(existing, orderByField, r.Value)
 				}
 			}
 		}

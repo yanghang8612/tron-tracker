@@ -98,3 +98,26 @@ func CompactUserTokenStatsTableSQL(tableName string, compressed bool) string {
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci%s",
 		tableName, rowFormatClause(compressed))
 }
+
+// CompactChargersTableSQL builds the CREATE TABLE DDL for the compact
+// chargers table clustered on PRIMARY KEY (address) with no secondary indexes.
+func CompactChargersTableSQL(tableName string) string {
+	return fmt.Sprintf("CREATE TABLE `%s` (\n"+
+		"  `address` varchar(34) NOT NULL,\n"+
+		"  `exchange_name` varchar(128) NOT NULL DEFAULT '',\n"+
+		"  `is_fake` tinyint(1) NOT NULL DEFAULT '0',\n"+
+		"  PRIMARY KEY (`address`)\n"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+		tableName)
+}
+
+// CompactChargerBackupsTableSQL builds the CREATE TABLE DDL for the sparse
+// charger_backups table clustered on PRIMARY KEY (address).
+func CompactChargerBackupsTableSQL(tableName string) string {
+	return fmt.Sprintf("CREATE TABLE `%s` (\n"+
+		"  `address` varchar(34) NOT NULL,\n"+
+		"  `backup_address` varchar(128) NOT NULL,\n"+
+		"  PRIMARY KEY (`address`)\n"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+		tableName)
+}

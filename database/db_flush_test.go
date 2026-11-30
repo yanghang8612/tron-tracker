@@ -36,6 +36,7 @@ func newFlushTestDB(t *testing.T) *RawDB {
 		&models.FeeStatistic{},
 		&models.ExchangeStatistic{},
 		&models.Charger{},
+		&models.ChargerBackup{},
 		&models.ResourceTransaction{},
 		&models.ResourceTransactionDay{},
 		&models.DailySummaryDay{},

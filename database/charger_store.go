@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/base58"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"tron-tracker/common"
 	"tron-tracker/database/models"
@@ -37,16 +38,52 @@ type chargerView struct {
 // ChargerStore holds all chargers in a compact, pointer-free form and owns
 // their persistence. All access is guarded by mu.
 type ChargerStore struct {
-	mu          sync.RWMutex
-	chargers    map[[20]byte]compactCharger // main table, pointer-free
-	addrBackups map[[20]byte][20]byte       // backup is a real address (orthogonal to isFake)
-	confBackups map[[20]byte]uint16         // backup is a conflicting exchange name (idx into names)
-	names       []string                    // idx -> exchange name (deduped)
-	nameToIdx   map[string]uint16
-	dirty       map[[20]byte]struct{} // pending-persist set, replaces chargersToSave
-	skipped     int                   // rows skipped during Load (invalid address)
-	db          *gorm.DB
-	logger      *zap.SugaredLogger
+	mu            sync.RWMutex
+	chargers      map[[20]byte]compactCharger // main table, pointer-free
+	addrBackups   map[[20]byte][20]byte       // backup is a real address (orthogonal to isFake)
+	confBackups   map[[20]byte]uint16         // backup is a conflicting exchange name (idx into names)
+	names         []string                    // idx -> exchange name (deduped)
+	nameToIdx     map[string]uint16
+	dirty         map[[20]byte]struct{} // pending-persist set, replaces chargersToSave
+	skipped       int                   // rows skipped during Load (invalid address)
+	legacySchema  bool                  // true while chargers has legacy id + backup_address columns
+	schemaChecked bool
+	db            *gorm.DB
+	logger        *zap.SugaredLogger
+}
+
+type legacyChargerRow struct {
+	ID            uint   `gorm:"primaryKey"`
+	Address       string `gorm:"size:34;index"`
+	ExchangeName  string
+	BackupAddress string `gorm:"size:34"`
+	IsFake        bool
+}
+
+func (legacyChargerRow) TableName() string {
+	return "chargers"
+}
+
+func (s *ChargerStore) detectSchemaLocked() {
+	if s.db == nil {
+		s.legacySchema = false
+		s.schemaChecked = true
+		return
+	}
+	var cnt int64
+	if err := s.db.Raw(
+		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'chargers' AND column_name = 'backup_address'",
+	).Scan(&cnt).Error; err != nil {
+		s.logger.Fatalf("detect chargers schema: %v", err)
+	}
+	s.legacySchema = cnt > 0
+	s.schemaChecked = true
+	if !s.legacySchema {
+		ddl := strings.Replace(CompactChargerBackupsTableSQL("charger_backups"), "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
+		if err := s.db.Exec(ddl).Error; err != nil {
+			s.logger.Fatalf("ensure charger_backups table: %v", err)
+		}
+	}
 }
 
 // decodeAddr converts a base58check TRON address into its 20-byte payload.
@@ -266,13 +303,19 @@ func (s *ChargerStore) toModel(key [20]byte, cc compactCharger) *models.Charger 
 func (s *ChargerStore) Load() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db.Migrator().HasTable(&models.Charger{}) {
+	if s.db.Migrator().HasTable("chargers") {
+		s.detectSchemaLocked()
 		s.loadFromDBLocked()
 		return
 	}
-	if err := s.db.AutoMigrate(&models.Charger{}); err != nil {
+	if err := s.db.Exec(CompactChargersTableSQL("chargers")).Error; err != nil {
 		panic(err)
 	}
+	if err := s.db.Exec(CompactChargerBackupsTableSQL("charger_backups")).Error; err != nil {
+		panic(err)
+	}
+	s.legacySchema = false
+	s.schemaChecked = true
 	s.bootstrapFromFileLocked()
 }
 
@@ -285,6 +328,10 @@ func (s *ChargerStore) loadFromDBLocked() {
 }
 
 func (s *ChargerStore) streamChargersLocked() error {
+	if !s.schemaChecked {
+		s.detectSchemaLocked()
+	}
+
 	// InnoDB's estimate avoids a second full scan. The map can still grow
 	// when the estimate is low or unavailable.
 	var estimate int
@@ -294,9 +341,34 @@ func (s *ChargerStore) streamChargersLocked() error {
 		s.chargers = make(map[[20]byte]compactCharger, estimate)
 	}
 
-	// NULL fields in older rows were read as zero values by GORM.
-	rows, err := s.db.Raw("SELECT id, COALESCE(address, ''), COALESCE(exchange_name, ''), " +
-		"COALESCE(backup_address, ''), COALESCE(is_fake, 0) FROM chargers ORDER BY id").Rows()
+	if s.legacySchema {
+		// NULL fields in older rows were read as zero values by GORM.
+		rows, err := s.db.Raw("SELECT id, COALESCE(address, ''), COALESCE(exchange_name, ''), " +
+			"COALESCE(backup_address, ''), COALESCE(is_fake, 0) FROM chargers ORDER BY id").Rows()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		var charger models.Charger
+		loaded := 0
+		for rows.Next() {
+			if err := rows.Scan(&charger.ID, &charger.Address, &charger.ExchangeName, &charger.BackupAddress, &charger.IsFake); err != nil {
+				return fmt.Errorf("scan charger after %d rows: %w", loaded, err)
+			}
+			s.applyModel(&charger)
+			loaded++
+			if loaded%1_000_000 == 0 {
+				s.logger.Infof("Loaded [%d] chargers", loaded)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("stream chargers after %d rows: %w", loaded, err)
+		}
+		return nil
+	}
+
+	rows, err := s.db.Raw("SELECT COALESCE(address, ''), COALESCE(exchange_name, ''), COALESCE(is_fake, 0) FROM chargers").Rows()
 	if err != nil {
 		return err
 	}
@@ -305,7 +377,9 @@ func (s *ChargerStore) streamChargersLocked() error {
 	var charger models.Charger
 	loaded := 0
 	for rows.Next() {
-		if err := rows.Scan(&charger.ID, &charger.Address, &charger.ExchangeName, &charger.BackupAddress, &charger.IsFake); err != nil {
+		charger.ID = 0
+		charger.BackupAddress = ""
+		if err := rows.Scan(&charger.Address, &charger.ExchangeName, &charger.IsFake); err != nil {
 			return fmt.Errorf("scan charger after %d rows: %w", loaded, err)
 		}
 		s.applyModel(&charger)
@@ -317,7 +391,35 @@ func (s *ChargerStore) streamChargersLocked() error {
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("stream chargers after %d rows: %w", loaded, err)
 	}
-	return nil
+
+	bRows, err := s.db.Raw("SELECT COALESCE(address, ''), COALESCE(backup_address, '') FROM charger_backups").Rows()
+	if err != nil {
+		return err
+	}
+	defer bRows.Close()
+
+	var addr, backup string
+	for bRows.Next() {
+		if err := bRows.Scan(&addr, &backup); err != nil {
+			return fmt.Errorf("scan charger backup: %w", err)
+		}
+		key, ok := decodeAddr(addr)
+		if !ok || backup == "" {
+			continue
+		}
+		cc, exists := s.chargers[key]
+		if !exists {
+			continue
+		}
+		if bk, ok := decodeAddr(backup); ok {
+			s.addrBackups[key] = bk
+		} else if cc.isFake {
+			s.confBackups[key] = s.internName(backup)
+		} else {
+			s.logger.Errorf("dirty backup on non-fake charger %s: %q (dropped)", addr, backup)
+		}
+	}
+	return bRows.Err()
 }
 
 func (s *ChargerStore) bootstrapFromFileLocked() {
@@ -335,7 +437,7 @@ func (s *ChargerStore) bootstrapFromFileLocked() {
 		if len(batch) == 0 {
 			return
 		}
-		s.db.Create(&batch)
+		s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&batch)
 		for _, m := range batch {
 			s.applyModel(m)
 		}
@@ -363,38 +465,114 @@ func (s *ChargerStore) bootstrapFromFileLocked() {
 const chargerWriteBatch = 500
 
 // doFlushLocked writes bounded batches. Only a successful batch can back-fill
-// IDs and remove dirty keys, so a later failure leaves the rest retryable.
+// IDs (legacy mode) and remove dirty keys, so a later failure leaves the rest retryable.
 func (s *ChargerStore) doFlushLocked() error {
 	if len(s.dirty) == 0 {
 		return nil
 	}
+	if !s.schemaChecked && s.db != nil {
+		s.detectSchemaLocked()
+	}
+
 	capacity := min(len(s.dirty), chargerWriteBatch)
-	batch := make([]models.Charger, 0, capacity)
+	if s.legacySchema {
+		batch := make([]legacyChargerRow, 0, capacity)
+		keys := make([][20]byte, 0, capacity)
+		flush := func() error {
+			if err := s.db.Save(&batch).Error; err != nil {
+				return fmt.Errorf("flush %d chargers: %w", len(batch), err)
+			}
+			for i, key := range keys {
+				if cc, id := s.chargers[key], uint32(batch[i].ID); id != 0 && id != cc.id {
+					cc.id = id
+					s.chargers[key] = cc
+				}
+				delete(s.dirty, key)
+			}
+			batch, keys = batch[:0], keys[:0]
+			return nil
+		}
+		for key := range s.dirty {
+			m := s.toModel(key, s.chargers[key])
+			batch = append(batch, legacyChargerRow{
+				ID:            m.ID,
+				Address:       m.Address,
+				ExchangeName:  m.ExchangeName,
+				BackupAddress: m.BackupAddress,
+				IsFake:        m.IsFake,
+			})
+			keys = append(keys, key)
+			if len(batch) == capacity {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+		}
+		if len(batch) > 0 {
+			return flush()
+		}
+		return nil
+	}
+
+	mainBatch := make([]models.Charger, 0, capacity)
+	upsertBackups := make([]models.ChargerBackup, 0, capacity/8+1)
+	clearBackups := make([]string, 0, capacity/8+1)
 	keys := make([][20]byte, 0, capacity)
 	flush := func() error {
-		if err := s.db.Save(&batch).Error; err != nil {
-			return fmt.Errorf("flush %d chargers: %w", len(batch), err)
-		}
-		for i, key := range keys {
-			if cc, id := s.chargers[key], uint32(batch[i].ID); id != 0 && id != cc.id {
-				cc.id = id
-				s.chargers[key] = cc
+		if err := s.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "address"}},
+				DoUpdates: clause.AssignmentColumns([]string{"exchange_name", "is_fake"}),
+			}).Create(&mainBatch).Error; err != nil {
+				return fmt.Errorf("flush %d chargers: %w", len(mainBatch), err)
 			}
+			if len(upsertBackups) > 0 {
+				if err := tx.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "address"}},
+					DoUpdates: clause.AssignmentColumns([]string{"backup_address"}),
+				}).Create(&upsertBackups).Error; err != nil {
+					return fmt.Errorf("flush %d charger backups: %w", len(upsertBackups), err)
+				}
+			}
+			if len(clearBackups) > 0 {
+				if err := tx.Where("address IN ?", clearBackups).Delete(&models.ChargerBackup{}).Error; err != nil {
+					return fmt.Errorf("clear %d charger backups: %w", len(clearBackups), err)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, key := range keys {
 			delete(s.dirty, key)
 		}
-		batch, keys = batch[:0], keys[:0]
+		mainBatch, upsertBackups, clearBackups, keys = mainBatch[:0], upsertBackups[:0], clearBackups[:0], keys[:0]
 		return nil
 	}
 	for key := range s.dirty {
-		batch = append(batch, *s.toModel(key, s.chargers[key]))
+		cc := s.chargers[key]
+		addr := encodeAddr(key)
+		mainBatch = append(mainBatch, models.Charger{
+			Address:      addr,
+			ExchangeName: s.names[cc.exchangeIdx],
+			IsFake:       cc.isFake,
+		})
+		if bk := s.rebuildBackupLocked(key); bk != "" {
+			upsertBackups = append(upsertBackups, models.ChargerBackup{
+				Address:       addr,
+				BackupAddress: bk,
+			})
+		} else {
+			clearBackups = append(clearBackups, addr)
+		}
 		keys = append(keys, key)
-		if len(batch) == capacity {
+		if len(mainBatch) == capacity {
 			if err := flush(); err != nil {
 				return err
 			}
 		}
 	}
-	if len(batch) > 0 {
+	if len(mainBatch) > 0 {
 		return flush()
 	}
 	return nil

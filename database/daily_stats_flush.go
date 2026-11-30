@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -17,7 +16,7 @@ import (
 
 type dbCache struct {
 	fromStats      map[string]*models.UserStatistic
-	toStats        map[string]*models.UserStatistic
+	toStats        map[string]*models.ToStatistic
 	tokenStats     map[string]*models.TokenStatistic
 	userTokenStats map[string]*models.UserTokenStatistic
 }
@@ -25,7 +24,7 @@ type dbCache struct {
 func newCache() *dbCache {
 	return &dbCache{
 		fromStats:      make(map[string]*models.UserStatistic),
-		toStats:        make(map[string]*models.UserStatistic),
+		toStats:        make(map[string]*models.ToStatistic),
 		tokenStats:     make(map[string]*models.TokenStatistic),
 		userTokenStats: make(map[string]*models.UserTokenStatistic),
 	}
@@ -40,7 +39,7 @@ func (cache *dbCache) accumulate(mask dailyStatMask, tx *models.Transaction) {
 	}
 	if mask&statRecipient != 0 {
 		if cache.toStats[tx.ToAddr] == nil {
-			cache.toStats[tx.ToAddr] = models.NewUserStatistic(tx.ToAddr)
+			cache.toStats[tx.ToAddr] = models.NewToStatistic(tx.ToAddr)
 		}
 		cache.toStats[tx.ToAddr].Add(tx)
 	}
@@ -128,7 +127,7 @@ var dailyStatsTables = []struct {
 	model  any
 }{
 	{fromStatsPrefix, &models.UserStatistic{}},
-	{toStatsPrefix, &models.UserStatistic{}},
+	{toStatsPrefix, &models.ToStatistic{}},
 	{tokenStatsPrefix, &models.TokenStatistic{}},
 	{userTokenStatsPrefix, &models.UserTokenStatistic{}},
 }
@@ -155,8 +154,7 @@ func (db *RawDB) flushDailyStats(date string) error {
 		if err := gdb.Raw("SELECT CONCAT(@@hostname, ':', @@port, ':', DATABASE())").Scan(&namespace).Error; err != nil {
 			return err
 		}
-		hash := sha256.Sum256([]byte(namespace))
-		name := fmt.Sprintf("tracker-flush-%x-%s", hash[:16], date)
+		name := FlushLockName(namespace, date)
 		var acquired int
 		if err := gdb.Raw("SELECT GET_LOCK(?, 0)", name).Scan(&acquired).Error; err != nil {
 			return err
@@ -177,7 +175,11 @@ func (db *RawDB) flushDailyStats(date string) error {
 	if err := db.DropStaleStatsTables(dailyTableRetentionCutoff(time.Now())); err != nil {
 		db.logger.Errorf("drop stale daily tables: %v", err)
 	}
+	if err := db.DropExpiredToStatsTables(toStatsRetentionCutoff(time.Now())); err != nil {
+		db.logger.Errorf("drop expired to_stats tables: %v", err)
+	}
 	db.reconcileTxIndexes(txIndexRetainDays)
+	db.reconcileStatsIndexes(statsIndexRetainDays)
 	db.logger.Infof("Flushed daily stats for [%s]", date)
 	return nil
 }
@@ -211,7 +213,7 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 		FindInBatches(&batch, 500, func(_ *gorm.DB, _ int) error {
 			for _, tx := range batch {
 				totals.add(tx)
-				if err := spill.add(newDailyStatRecord(tx)); err != nil {
+				if err := spill.add(newDailyStatRecord(tx, db.isValidToken(tx.Name))); err != nil {
 					return err
 				}
 			}
@@ -227,27 +229,36 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 			db.logger.Warnf("Clean up daily statistics staging tables for %s: %v", date, err)
 		}
 	}()
-	for _, spec := range dailyStatsTables {
-		stage := statsStagePrefix + spec.prefix + date
-		if err := gdb.Table(stage).Migrator().CreateTable(spec.model); err != nil {
-			return fmt.Errorf("create %s: %w", stage, err)
-		}
-	}
 
 	fromTable := statsStagePrefix + fromStatsPrefix + date
+	toTable := statsStagePrefix + toStatsPrefix + date
 	tokenTable := statsStagePrefix + tokenStatsPrefix + date
+	userTokenTable := statsStagePrefix + userTokenStatsPrefix + date
+	for _, ddl := range []string{
+		CompactFromStatsTableSQL(fromTable, false),
+		CompactToStatsTableSQL(toTable),
+		CompactUserTokenStatsTableSQL(userTokenTable, false),
+	} {
+		if err := gdb.Exec(ddl).Error; err != nil {
+			return fmt.Errorf("create staging table: %w", err)
+		}
+	}
+	if err := gdb.Table(tokenTable).Migrator().CreateTable(&models.TokenStatistic{}); err != nil {
+		return fmt.Errorf("create %s: %w", tokenTable, err)
+	}
+
 	start = time.Now()
 	if err := spill.drain(dailyStatsBucketKeys, func(cache *dbCache) error {
 		if err := createInBatches(gdb, fromTable, cache.fromStats); err != nil {
 			return fmt.Errorf("write from stats: %w", err)
 		}
-		if err := createInBatches(gdb, statsStagePrefix+toStatsPrefix+date, cache.toStats); err != nil {
+		if err := createInBatches(gdb, toTable, cache.toStats); err != nil {
 			return fmt.Errorf("write to stats: %w", err)
 		}
 		if err := createInBatches(gdb, tokenTable, cache.tokenStats); err != nil {
 			return fmt.Errorf("write token stats: %w", err)
 		}
-		if err := createInBatches(gdb, statsStagePrefix+userTokenStatsPrefix+date, cache.userTokenStats); err != nil {
+		if err := createInBatches(gdb, userTokenTable, cache.userTokenStats); err != nil {
 			return fmt.Errorf("write user token stats: %w", err)
 		}
 		return nil
@@ -264,8 +275,7 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 			return fmt.Errorf("write total token stats: %w", err)
 		}
 	}
-	if err := gdb.Exec("ALTER TABLE `" + fromTable +
-		"` ADD INDEX idx_fee_addr (fee, address), ADD INDEX idx_energy_total (energy_total)").Error; err != nil {
+	if err := gdb.Exec("ALTER TABLE `" + fromTable + "` ADD INDEX idx_fee_addr (fee)").Error; err != nil {
 		return fmt.Errorf("index %s: %w", fromTable, err)
 	}
 	db.logger.Infof("Staged daily statistics for [%s] in %s", date, time.Since(start))
@@ -286,6 +296,14 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 		}
 		if err := tx.Create(totals.fee).Error; err != nil {
 			return fmt.Errorf("write fee stats %s: %w", date, err)
+		}
+		if totals.from != nil {
+			if err := tx.Where("tx_date = ?", date).Delete(&models.DailyTotalStatistic{}).Error; err != nil {
+				return fmt.Errorf("delete daily total stats %s: %w", date, err)
+			}
+			if err := tx.Create(models.NewDailyTotalStatistic(date, totals.from)).Error; err != nil {
+				return fmt.Errorf("write daily total stats %s: %w", date, err)
+			}
 		}
 		return replaceExchangeStatistics(tx, date, exchangeStats)
 	}); err != nil {

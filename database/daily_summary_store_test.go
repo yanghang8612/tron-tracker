@@ -202,3 +202,42 @@ func TestAddUserStatMetricAndMerge(t *testing.T) {
 		t.Fatalf("TAddr2 fee=%d, want 50", resultMap["TAddr2"].Fee)
 	}
 }
+
+func TestTokenLookupCaseInsensitiveAndShouldDropFromStatsIndex(t *testing.T) {
+	rdb := &RawDB{
+		validTokens: map[string]string{
+			"TRX":                                "TRX",
+			"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t": "USDT",
+			"TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5": "sTRX",
+			"TXJgMdjVX5dKiQaUi9QobwNxtSQaFqccvd": "jUSDT",
+		},
+	}
+	if got := rdb.GetTokenAddress("strx"); got != "TU3kjFuhtEo42tsCBtfYUAZxoqQ4yuSLQ5" {
+		t.Fatalf("GetTokenAddress(strx) = %q", got)
+	}
+	if got := rdb.GetTokenAddress("JUSDT"); got != "TXJgMdjVX5dKiQaUi9QobwNxtSQaFqccvd" {
+		t.Fatalf("GetTokenAddress(JUSDT) = %q", got)
+	}
+	if got := rdb.GetTokenName("strx"); got != "sTRX" {
+		t.Fatalf("GetTokenName(strx) = %q", got)
+	}
+	if !rdb.isValidToken("TRX") || rdb.isValidToken("TSpam") {
+		t.Fatal("isValidToken mismatch")
+	}
+
+	if !shouldDropFromStatsIndex("idx_energy_total", "261129", "261031", true) {
+		t.Fatal("idx_energy_total must drop when summaryDone=true")
+	}
+	if shouldDropFromStatsIndex("idx_energy_total", "261129", "261031", false) {
+		t.Fatal("idx_energy_total must stay when in-window and summaryDone=false")
+	}
+	if shouldDropFromStatsIndex("idx_fee_addr", "261129", "261031", true) {
+		t.Fatal("idx_fee_addr must stay inside hot window")
+	}
+	if !shouldDropFromStatsIndex("idx_fee_addr", "261001", "261031", true) {
+		t.Fatal("idx_fee_addr must drop when older than cutoff and summarized")
+	}
+	if shouldDropFromStatsIndex("idx_fee_addr", "261001", "261031", false) {
+		t.Fatal("idx_fee_addr must stay when unsummarized even past cutoff")
+	}
+}

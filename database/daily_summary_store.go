@@ -555,6 +555,12 @@ func (db *RawDB) BuildDailySummariesForDate(ctx context.Context, date string) er
 	totals := []models.DailyNetworkTotal{addrBuilder.fromTotal, addrBuilder.toTotal}
 	topNRows := addrBuilder.buildTopNRows(date)
 
+	totalRow := models.NewUserStatistic("")
+	hasTotalRow := false
+	if err := db.db.WithContext(ctx).Table(fromTable).Where("address = ?", "total").Limit(1).Find(totalRow).Error; err == nil && totalRow.Address == "total" {
+		hasTotalRow = true
+	}
+
 	return db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, m := range []interface{}{
 			&models.DailySummaryDay{},
@@ -566,6 +572,14 @@ func (db *RawDB) BuildDailySummariesForDate(ctx context.Context, date string) er
 			&models.DailyAddressTopN{},
 		} {
 			if err := tx.Where("tx_date = ?", date).Delete(m).Error; err != nil {
+				return err
+			}
+		}
+		if hasTotalRow {
+			if err := tx.Where("tx_date = ?", date).Delete(&models.DailyTotalStatistic{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(models.NewDailyTotalStatistic(date, totalRow)).Error; err != nil {
 				return err
 			}
 		}

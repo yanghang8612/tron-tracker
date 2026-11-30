@@ -17,7 +17,7 @@ func TestAccumulateAttribution(t *testing.T) {
 	totals := dailyStatTotals{fee: models.NewFeeStatistic("250101")}
 	add := func(tx *models.Transaction) {
 		totals.add(tx)
-		cache.accumulate(newDailyStatRecord(tx).Mask, tx)
+		cache.accumulate(newDailyStatRecord(tx, true).Mask, tx)
 	}
 
 	// TRX transfer: Owner=A, From=A, To=B
@@ -31,6 +31,9 @@ func TestAccumulateAttribution(t *testing.T) {
 	}
 	if cache.toStats["B"] == nil {
 		t.Fatal("toStats must be keyed by ToAddr")
+	}
+	if cache.toStats["B"].Fee != 100 || cache.toStats["B"].TRXTotal != 1 || cache.toStats["B"].TxTotal != 1 {
+		t.Fatalf("toStats[B] = %+v, want fee=100 trx=1 tx=1", cache.toStats["B"])
 	}
 	if got := cache.fromStats["A"].Fee; got != 100 {
 		t.Fatalf("from A fee = %d, want 100", got)

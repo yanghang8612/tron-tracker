@@ -45,6 +45,7 @@ func newFlushTestDB(t *testing.T) *RawDB {
 		&models.DailyAddrActivityStat{},
 		&models.DailyNetworkTotal{},
 		&models.DailyAddressTopN{},
+		&models.DailyTotalStatistic{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -110,18 +111,19 @@ func TestFlushDailyStatsEquivalenceAndIdempotency(t *testing.T) {
 	const date = "260101"
 
 	seedTxs(t, db, date, []*models.Transaction{
-		mkTx(1, "A", "A", "B", "TRX", 2_000_000, 100), // counted
-		mkTx(1, "A", "A", "C", "TRX", 3_000_000, 200), // counted
-		mkTx(255, "X", "A", "B", USDT, 9_000_000, 0),  // TransferType -> excluded
+		mkTx(1, "A", "A", "B", "TRX", 2_000_000, 100),                  // counted (TRX valid)
+		mkTx(1, "A", "A", "C", "TRX", 3_000_000, 200),                  // counted (TRX valid)
+		mkTx(31, "D", "D", "E", "TSpamToken111111111111111111111111", 500, 50), // counted in token_stats only, excluded from user_token_stats
+		mkTx(255, "X", "A", "B", USDT, 9_000_000, 0),                   // TransferType -> excluded
 	})
 
 	if err := db.flushDailyStats(date); err != nil {
 		t.Fatalf("flushDailyStats: %v", err)
 	}
 
-	// from_stats_<date>: A, total (2 rows); excluded transfer doesn't add X
-	if got := countTable(t, db, "from_stats_"+date); got != 2 {
-		t.Fatalf("from_stats rows = %d, want 2 (A,total)", got)
+	// from_stats_<date>: A, D, total (3 rows); excluded transfer doesn't add X
+	if got := countTable(t, db, "from_stats_"+date); got != 3 {
+		t.Fatalf("from_stats rows = %d, want 3 (A,D,total)", got)
 	}
 	var a models.UserStatistic
 	db.db.Table("from_stats_"+date).Where("address = ?", "A").Take(&a)
@@ -129,12 +131,32 @@ func TestFlushDailyStatsEquivalenceAndIdempotency(t *testing.T) {
 		t.Fatalf("A fee=%d tx=%d, want 300/2 (transfer excluded)", a.Fee, a.TxTotal)
 	}
 
+	// Verify compact schema & filtered user_token_stats + daily_total_statistics
+	if hasID, err := hasTableColumn(db.db, "from_stats_"+date, "id"); err != nil || hasID {
+		t.Fatalf("from_stats_%s should not have id column (hasID=%v, err=%v)", date, hasID, err)
+	}
+	if hasID, err := hasTableColumn(db.db, "to_stats_"+date, "id"); err != nil || hasID {
+		t.Fatalf("to_stats_%s should not have id column (hasID=%v, err=%v)", date, hasID, err)
+	}
+	if hasID, err := hasTableColumn(db.db, "user_token_stats_"+date, "id"); err != nil || hasID {
+		t.Fatalf("user_token_stats_%s should not have id column (hasID=%v, err=%v)", date, hasID, err)
+	}
+	if got := countTable(t, db, "token_stats_"+date); got != 3 {
+		t.Fatalf("token_stats rows = %d, want 3 (TRX, spam token, total)", got)
+	}
+	if got := countTable(t, db, "user_token_stats_"+date); got != 3 {
+		t.Fatalf("user_token_stats rows = %d, want 3 (TRX only for A,B,C; spam excluded)", got)
+	}
+	if got := countTable(t, db, "daily_total_statistics"); got != 1 {
+		t.Fatalf("daily_total_statistics rows = %d, want 1", got)
+	}
+
 	// idempotency: second flush must not double rows or values
 	if err := db.flushDailyStats(date); err != nil {
 		t.Fatalf("second flushDailyStats: %v", err)
 	}
-	if got := countTable(t, db, "from_stats_"+date); got != 2 {
-		t.Fatalf("after re-flush from_stats rows = %d, want 2", got)
+	if got := countTable(t, db, "from_stats_"+date); got != 3 {
+		t.Fatalf("after re-flush from_stats rows = %d, want 3", got)
 	}
 	db.db.Table("from_stats_"+date).Where("address = ?", "A").Take(&a)
 	if a.Fee != 300 {
@@ -143,6 +165,12 @@ func TestFlushDailyStatsEquivalenceAndIdempotency(t *testing.T) {
 	if got := countTable(t, db, "fee_statistics"); got != 1 {
 		t.Fatalf("fee_statistics rows = %d, want 1 (delete-before-write)", got)
 	}
+}
+
+func hasTableColumn(gdb interface{ Raw(string, ...any) *gorm.DB }, table, col string) (bool, error) {
+	var cnt int64
+	err := gdb.Raw("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?", table, col).Scan(&cnt).Error
+	return cnt > 0, err
 }
 
 func TestFlushDailyStatsFailedStagingKeepsPublishedTables(t *testing.T) {

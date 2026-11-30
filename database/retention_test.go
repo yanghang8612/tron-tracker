@@ -50,3 +50,13 @@ func TestTransactionRetentionProtectsUnprocessedDays(t *testing.T) {
 		})
 	}
 }
+
+func TestToStatsRetentionCutoff(t *testing.T) {
+	shanghai := time.FixedZone("Asia/Shanghai", 8*60*60)
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, shanghai) // 2026-11-30 01:00 UTC
+	got := toStatsRetentionCutoff(now)
+	want := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("toStatsRetentionCutoff = %v, want %v", got, want)
+	}
+}

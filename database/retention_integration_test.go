@@ -121,3 +121,27 @@ func TestDropStaleDailyTablesReportsDropFailure(t *testing.T) {
 		t.Fatal("failed DROP lost table or migration cache entry")
 	}
 }
+
+func TestDropExpiredToStatsTablesRequiresDailySummary(t *testing.T) {
+	db := retentionTestDB(t)
+	// Expired and summarized -> dropped; expired but unsummarized -> kept; in-window -> kept.
+	for _, d := range []string{"260901", "260902", "261001"} {
+		createRetentionTestTable(t, db, "to_stats_"+d)
+	}
+	if err := db.db.Create(&models.DailySummaryDay{TxDate: "260901"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if err := db.DropExpiredToStatsTables(cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if db.db.Migrator().HasTable("to_stats_260901") || db.isTableMigrated["to_stats_260901"] {
+		t.Fatal("summarized expired to_stats_260901 should be dropped")
+	}
+	if !db.db.Migrator().HasTable("to_stats_260902") {
+		t.Fatal("unsummarized expired to_stats_260902 must be kept")
+	}
+	if !db.db.Migrator().HasTable("to_stats_261001") {
+		t.Fatal("boundary in-window to_stats_261001 must be kept")
+	}
+}

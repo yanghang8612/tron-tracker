@@ -163,6 +163,7 @@ func New(cfg *config.DBConfig) *RawDB {
 		&models.DailyAddrActivityStat{},
 		&models.DailyNetworkTotal{},
 		&models.DailyAddressTopN{},
+		&models.DailyTotalStatistic{},
 	)
 	if dbErr != nil {
 		panic(dbErr)
@@ -414,6 +415,11 @@ func (db *RawDB) GetLastTrackedBlockTime() int64 {
 	return db.lastTrackedBlockTime
 }
 
+func (db *RawDB) isValidToken(token string) bool {
+	_, ok := db.validTokens[token]
+	return ok
+}
+
 func (db *RawDB) GetTokenName(addrOrName string) string {
 	if len(addrOrName) == 34 {
 		addr := addrOrName
@@ -422,7 +428,7 @@ func (db *RawDB) GetTokenName(addrOrName string) string {
 		}
 	} else {
 		for _, tokenName := range db.validTokens {
-			if tokenName == strings.ToUpper(addrOrName) {
+			if strings.EqualFold(tokenName, addrOrName) {
 				return tokenName
 			}
 		}
@@ -436,7 +442,7 @@ func (db *RawDB) GetTokenAddress(addrOrName string) string {
 	}
 
 	for addr, tokenName := range db.validTokens {
-		if tokenName == strings.ToUpper(addrOrName) {
+		if strings.EqualFold(tokenName, addrOrName) {
 			return addr
 		}
 	}
@@ -951,7 +957,24 @@ func (db *RawDB) GetTopTransferStatsByDateDays(date time.Time, days int, directi
 				defer func() { <-sem }()
 
 				var dayStats []*models.UserStatistic
-				db.db.Table(prefix+queryDate).Where("address <> ?", "total").Order(metric + " DESC").Limit(candidateK).Find(&dayStats)
+				if direction == "to" {
+					var toRows []*models.ToStatistic
+					db.db.Table(prefix+queryDate).Where("address <> ?", "total").Order(metric + " DESC").Limit(candidateK).Find(&toRows)
+					dayStats = make([]*models.UserStatistic, len(toRows))
+					for j, r := range toRows {
+						u := models.NewUserStatistic(r.Address)
+						u.Fee = r.Fee
+						u.EnergyTotal = r.EnergyTotal
+						u.TxTotal = r.TxTotal
+						u.TRXTotal = r.TRXTotal
+						u.SmallTRXTotal = r.SmallTRXTotal
+						u.TRC10Total = r.TRC10Total
+						u.USDTTotal = r.USDTTotal
+						dayStats[j] = u
+					}
+				} else {
+					db.db.Table(prefix+queryDate).Where("address <> ?", "total").Order(metric + " DESC").Limit(candidateK).Find(&dayStats)
+				}
 				perDay[i] = dayStats
 			}(i, queryDate)
 		}
@@ -1057,22 +1080,32 @@ func (db *RawDB) aggregateUserStatistic(date time.Time, days int, prefix string)
 
 		db.logger.Infof("Start querying %s for date [%s]", prefix, queryDate)
 
-		dayStats := make([]*models.UserStatistic, 0)
-		result := db.db.Table(prefix+queryDate).Where("address <> ?", "total").FindInBatches(&dayStats, 100, func(_ *gorm.DB, _ int) error {
-			for _, dayStat := range dayStats {
-				user := dayStat.Address
-
-				if _, ok := resultMap[user]; !ok {
-					resultMap[user] = dayStat
-				} else {
-					resultMap[user].Merge(dayStat)
-				}
+		rows, err := db.db.Table(prefix+queryDate).Where("address <> ?", "total").Rows()
+		if err != nil {
+			db.logger.Infof("Finish querying %s for date [%s], query rows: 0, error: %v", prefix, queryDate, err)
+			continue
+		}
+		var count int64
+		for rows.Next() {
+			dayStat := models.NewUserStatistic("")
+			if scanErr := db.db.ScanRows(rows, dayStat); scanErr != nil {
+				err = scanErr
+				break
 			}
+			count++
+			user := dayStat.Address
+			if existing, ok := resultMap[user]; !ok {
+				resultMap[user] = dayStat
+			} else {
+				existing.Merge(dayStat)
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil && err == nil {
+			err = rowsErr
+		}
+		_ = rows.Close()
 
-			return nil
-		})
-
-		db.logger.Infof("Finish querying %s for date [%s], query rows: %d, error: %v", prefix, queryDate, result.RowsAffected, result.Error)
+		db.logger.Infof("Finish querying %s for date [%s], query rows: %d, error: %v", prefix, queryDate, count, err)
 	}
 
 	return resultMap
@@ -1177,8 +1210,30 @@ func (db *RawDB) GetFeeAndEnergyByDateUsers(date string, users []string) (int64,
 
 func (db *RawDB) GetTotalStatisticsByDateDays(date time.Time, days int) *models.UserStatistic {
 	result := models.NewUserStatistic("")
+	if days < 1 {
+		return result
+	}
+
+	dates := make([]string, days)
 	for i := 0; i < days; i++ {
-		queryDate := date.AddDate(0, 0, i).Format("060102")
+		dates[i] = date.AddDate(0, 0, i).Format("060102")
+	}
+
+	covered := make(map[string]bool, len(dates))
+	var rows []models.DailyTotalStatistic
+	if err := db.db.Where("tx_date IN ?", dates).Find(&rows).Error; err == nil {
+		for i := range rows {
+			covered[rows[i].TxDate] = true
+			result.Merge(rows[i].ToUserStatistic())
+		}
+	} else {
+		db.logger.Errorf("read daily_total_statistics: %v", err)
+	}
+
+	for _, queryDate := range dates {
+		if covered[queryDate] {
+			continue
+		}
 		dayStat := models.NewUserStatistic("")
 		db.db.Table("from_stats_"+queryDate).Where("address = ?", "total").Limit(1).Find(dayStat)
 		result.Merge(dayStat)
@@ -3187,6 +3242,76 @@ func (db *RawDB) rollDelegateAmountIndexes(cutoff string) {
 			}
 		} else if !have[t] {
 			db.ensureIndex(t, txAmountIndexName, txAmountIndexCols)
+		}
+	}
+}
+
+const statsIndexRetainDays = 30
+
+func shouldDropFromStatsIndex(indexName, suffix, cutoff string, summaryDone bool) bool {
+	switch indexName {
+	case "idx_energy_total":
+		return suffix < cutoff || summaryDone
+	case "idx_fee_addr":
+		return suffix < cutoff && summaryDone
+	default:
+		return false
+	}
+}
+
+// reconcileStatsIndexes drops redundant secondary indexes on from_stats_YYMMDD
+// tables once they age past retainDays and have been projected into daily_summary_days.
+func (db *RawDB) reconcileStatsIndexes(retainDays int) {
+	cutoff := time.Now().UTC().AddDate(0, 0, -retainDays).Format("060102")
+	var pairs []string
+	if err := db.db.Raw(
+		"SELECT DISTINCT CONCAT(table_name, '|', index_name) FROM information_schema.statistics " +
+			"WHERE table_schema = DATABASE() AND table_name LIKE 'from\\_stats\\_%' " +
+			"AND index_name IN ('idx_fee_addr', 'idx_energy_total')",
+	).Scan(&pairs).Error; err != nil {
+		db.logger.Errorf("list from_stats indexes: %v", err)
+		return
+	}
+	if len(pairs) == 0 {
+		return
+	}
+
+	type tableIdx struct {
+		table   string
+		suffix  string
+		idxName string
+	}
+	items := make([]tableIdx, 0, len(pairs))
+	suffixSet := make(map[string]struct{})
+	for _, p := range pairs {
+		i := strings.IndexByte(p, '|')
+		if i <= 0 {
+			continue
+		}
+		table := p[:i]
+		idxName := p[i+1:]
+		suffix := strings.TrimPrefix(table, fromStatsPrefix)
+		if len(suffix) != 6 {
+			continue
+		}
+		if _, err := time.Parse("060102", suffix); err != nil {
+			continue
+		}
+		items = append(items, tableIdx{table: table, suffix: suffix, idxName: idxName})
+		suffixSet[suffix] = struct{}{}
+	}
+	if len(items) == 0 {
+		return
+	}
+
+	suffixes := make([]string, 0, len(suffixSet))
+	for s := range suffixSet {
+		suffixes = append(suffixes, s)
+	}
+	completed := db.completedDailySummaryDays(context.Background(), suffixes)
+	for _, item := range items {
+		if shouldDropFromStatsIndex(item.idxName, item.suffix, cutoff, completed[item.suffix]) {
+			db.dropIndex(item.table, item.idxName)
 		}
 	}
 }

@@ -16,8 +16,8 @@ const (
 )
 
 type UserStatistic struct {
-	ID                uint                `gorm:"primaryKey" json:"-"`
-	Address           string              `gorm:"size:34;uniqueIndex" json:"address,omitempty"`
+	ID                uint                `gorm:"-" json:"-"`
+	Address           string              `gorm:"column:address;size:34;primaryKey" json:"address,omitempty"`
 	Fee               int64               `json:"fee"`
 	EnergyTotal       int64               `json:"energy_total"`
 	EnergyFee         int64               `json:"energy_fee"`
@@ -37,8 +37,54 @@ type UserStatistic struct {
 	DelegateTotal     int64               `json:"delegate_total"`
 	VoteTotal         int64               `json:"vote_total"`
 	MultiSigTotal     int64               `json:"multi_sig_total"`
-	TRXStats          types.TransferStats `json:"trx_transfer_stats"`
-	USDTStats         types.TransferStats `json:"usdt_transfer_stats"`
+	TRXStats          types.TransferStats `gorm:"type:varchar(255)" json:"trx_transfer_stats"`
+	USDTStats         types.TransferStats `gorm:"type:varchar(255)" json:"usdt_transfer_stats"`
+}
+
+// ToStatistic stores only the subset of UserStatistic columns read for
+// to_stats_YYMMDD (preserving exact column names for /q compatibility).
+type ToStatistic struct {
+	Address       string `gorm:"column:address;size:34;primaryKey" json:"address,omitempty"`
+	Fee           int64  `gorm:"column:fee" json:"fee"`
+	EnergyTotal   int64  `gorm:"column:energy_total" json:"energy_total"`
+	TxTotal       int64  `gorm:"column:tx_total" json:"tx_total"`
+	TRXTotal      int64  `gorm:"column:trx_total" json:"trx_total"`
+	SmallTRXTotal int64  `gorm:"column:small_trx_total" json:"small_trx_total"`
+	TRC10Total    int64  `gorm:"column:trc10_total" json:"trc10_total"`
+	USDTTotal     int64  `gorm:"column:usdt_total" json:"usdt_total"`
+}
+
+func NewToStatistic(address string) *ToStatistic {
+	return &ToStatistic{Address: address}
+}
+
+func (o *ToStatistic) Add(tx *Transaction) {
+	if tx == nil {
+		return
+	}
+
+	o.Fee += tx.Fee
+	o.EnergyTotal += tx.EnergyTotal
+	o.TxTotal += 1
+
+	txType := tx.Type
+	if txType > 100 {
+		txType -= 100
+	}
+
+	switch txType {
+	case 1:
+		o.TRXTotal++
+		if tx.Amount.Int64() < 100000 {
+			o.SmallTRXTotal++
+		}
+	case 2:
+		o.TRC10Total++
+	case 30, 31:
+		if len(tx.ToAddr) > 0 && tx.Name == "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" {
+			o.USDTTotal++
+		}
+	}
 }
 
 func NewUserStatistic(address string) *UserStatistic {
@@ -158,11 +204,11 @@ func (o *UserStatistic) Metric(name string) (int64, bool) {
 }
 
 type UserTokenStatistic struct {
-	ID                    uint         `gorm:"primaryKey" json:"-"`
-	User                  string       `gorm:"size:34;index" json:"address"`
-	Token                 string       `gorm:"size:34;index" json:"token,omitempty"`
+	ID                    uint         `gorm:"-" json:"-"`
+	User                  string       `gorm:"column:user;size:34;primaryKey;priority:2" json:"address"`
+	Token                 string       `gorm:"column:token;size:34;primaryKey;priority:1" json:"token,omitempty"`
 	FromTXCount           int64        `json:"from_tx_count"`
-	FromAmount            types.BigInt `json:"from_amount"`
+	FromAmount            types.BigInt `gorm:"type:varchar(128)" json:"from_amount"`
 	FromFee               int64        `json:"from_fee"`
 	FromEnergyTotal       int64        `json:"from_energy_total"`
 	FromEnergyFee         int64        `json:"from_energy_fee"`
@@ -171,7 +217,7 @@ type UserTokenStatistic struct {
 	FromNetUsage          int64        `json:"from_net_usage"`
 	FromNetFee            int64        `json:"from_net_fee"`
 	ToTXCount             int64        `json:"to_tx_count"`
-	ToAmount              types.BigInt `json:"to_amount"`
+	ToAmount              types.BigInt `gorm:"type:varchar(128)" json:"to_amount"`
 	ToFee                 int64        `json:"to_fee"`
 	ToEnergyTotal         int64        `json:"to_energy_total"`
 	ToEnergyFee           int64        `json:"to_energy_fee"`

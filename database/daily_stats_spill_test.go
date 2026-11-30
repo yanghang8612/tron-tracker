@@ -29,7 +29,7 @@ func TestDailyStatSpillSplitKeepsCompleteKeys(t *testing.T) {
 			tx.Result = 0
 		}
 		want.accumulate(statOwner|statRecipient|statToken|statTokenSender|statTokenRecipient, tx)
-		if err := spill.add(newDailyStatRecord(tx)); err != nil {
+		if err := spill.add(newDailyStatRecord(tx, true)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,6 +53,15 @@ func TestDailyStatSpillSplitKeepsCompleteKeys(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatal("spilled statistics differ from the original transaction order")
+	}
+
+	// Non-valid tokens still enter statToken (token_stats_*), never user_token_stats_*.
+	spamRec := newDailyStatRecord(mkTx(31, "owner1", "from1", "to1", "TSpamToken111111111111111111111111", 500, 10), false)
+	if spamRec.Mask&statToken == 0 {
+		t.Fatal("non-valid token must still populate statToken")
+	}
+	if spamRec.Mask&(statTokenSender|statTokenRecipient) != 0 {
+		t.Fatalf("non-valid token must skip user_token stats, got mask=%v", spamRec.Mask)
 	}
 }
 

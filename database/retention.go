@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,11 +10,18 @@ import (
 	"tron-tracker/database/models"
 )
 
+const toStatsRetentionDays = 60
+
 // Daily tables are partitioned by UTC date. Keep the anniversary date itself,
 // including today's partial table, rather than using a fixed 365-day duration.
 func dailyTableRetentionCutoff(now time.Time) time.Time {
 	now = now.UTC()
 	return time.Date(now.Year()-1, now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func toStatsRetentionCutoff(now time.Time) time.Time {
+	now = now.UTC()
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -toStatsRetentionDays)
 }
 
 // transactionRetentionCutoff also protects source tables still needed by the
@@ -108,6 +116,58 @@ func (db *RawDB) DropStaleStatsTables(cutoff time.Time) error {
 			delete(db.isTableMigrated, table)
 			db.tableLock.Unlock()
 		}
+	}
+	return errors.Join(cleanupErrors...)
+}
+
+// DropExpiredToStatsTables drops to_stats_YYMMDD tables older than cutoff
+// strictly after the corresponding date has been projected into daily_summary_days.
+func (db *RawDB) DropExpiredToStatsTables(cutoff time.Time) error {
+	if cutoff.After(time.Now()) {
+		return fmt.Errorf("to_stats cutoff %s is in the future, refusing to drop", cutoff.Format("060102"))
+	}
+	cutoffStr := cutoff.UTC().Format("060102")
+	var tables []string
+	if err := db.db.Raw(
+		"SELECT table_name FROM information_schema.tables " +
+			"WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND table_name LIKE 'to\\_stats\\_%' ORDER BY table_name",
+	).Scan(&tables).Error; err != nil {
+		return fmt.Errorf("list to_stats tables: %w", err)
+	}
+
+	var candidates []string
+	for _, table := range tables {
+		if !strings.HasPrefix(table, toStatsPrefix) {
+			continue
+		}
+		suffix := strings.TrimPrefix(table, toStatsPrefix)
+		if len(suffix) != 6 {
+			continue
+		}
+		if _, err := time.Parse("060102", suffix); err != nil || suffix >= cutoffStr {
+			continue
+		}
+		candidates = append(candidates, suffix)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	completed := db.completedDailySummaryDays(context.Background(), candidates)
+	var cleanupErrors []error
+	for _, suffix := range candidates {
+		if !completed[suffix] {
+			continue
+		}
+		table := toStatsPrefix + suffix
+		db.logger.Infof("Dropping expired to_stats table %s (cutoff=%s)", table, cutoffStr)
+		if err := db.db.Exec("DROP TABLE IF EXISTS `" + table + "`").Error; err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("drop %s: %w", table, err))
+			continue
+		}
+		db.tableLock.Lock()
+		delete(db.isTableMigrated, table)
+		db.tableLock.Unlock()
 	}
 	return errors.Join(cleanupErrors...)
 }

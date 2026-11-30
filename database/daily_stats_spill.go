@@ -35,7 +35,7 @@ type dailyStatRecord struct {
 	Fee, EnergyTotal, EnergyFee, EnergyUsage, EnergyOriginUsage, NetUsage, NetFee int64
 }
 
-func newDailyStatRecord(tx *models.Transaction) dailyStatRecord {
+func newDailyStatRecord(tx *models.Transaction, trackUserToken bool) dailyStatRecord {
 	record := dailyStatRecord{
 		Owner: tx.OwnerAddr, From: tx.FromAddr, To: tx.ToAddr, Token: tx.Name, Amount: tx.Amount.String(),
 		Type: tx.Type, Result: tx.Result, SigCount: tx.SigCount,
@@ -52,7 +52,7 @@ func newDailyStatRecord(tx *models.Transaction) dailyStatRecord {
 		if tx.Name != "total" {
 			record.Mask |= statToken
 		}
-		if tx.FromAddr != "" && tx.ToAddr != "" {
+		if trackUserToken && tx.FromAddr != "" && tx.ToAddr != "" {
 			record.Mask |= statTokenSender | statTokenRecipient
 		}
 	}

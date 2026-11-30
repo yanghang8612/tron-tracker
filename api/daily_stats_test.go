@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http/httptest"
 	"testing"
@@ -23,7 +24,7 @@ func TestForEachStatsDayWindow(t *testing.T) {
 	var visited []string
 	days, missing, ok := s.forEachStatsDay(
 		statsTestContext("start_date=260801&days=3"),
-		func(date time.Time, day string) error {
+		func(_ context.Context, date time.Time, day string) error {
 			if date.Format("2006-01-02") != day {
 				t.Fatalf("date/day mismatch: %v vs %s", date, day)
 			}
@@ -48,7 +49,7 @@ func TestForEachStatsDayCap(t *testing.T) {
 	count := 0
 	days, _, ok := s.forEachStatsDay(
 		statsTestContext("start_date=260101&days=999"),
-		func(time.Time, string) error { count++; return nil })
+		func(context.Context, time.Time, string) error { count++; return nil })
 	if !ok || days != maxDailyStatsDays || count != maxDailyStatsDays {
 		t.Fatalf("days=%d count=%d, want both %d", days, count, maxDailyStatsDays)
 	}
@@ -56,7 +57,7 @@ func TestForEachStatsDayCap(t *testing.T) {
 	count = 0
 	days, _, ok = s.forEachStatsDay(
 		statsTestContext("start_date=260101&days=-5"),
-		func(time.Time, string) error { count++; return nil })
+		func(context.Context, time.Time, string) error { count++; return nil })
 	if !ok || days != 1 || count != 1 {
 		t.Fatalf("days=%d count=%d, want both 1", days, count)
 	}
@@ -69,7 +70,7 @@ func TestForEachStatsDayMissingTable(t *testing.T) {
 	s := &Server{}
 	days, missing, ok := s.forEachStatsDay(
 		statsTestContext("start_date=260801&days=3"),
-		func(_ time.Time, day string) error {
+		func(_ context.Context, _ time.Time, day string) error {
 			if day == "2026-08-02" {
 				return errors.New("Error 1146 (42S02): Table 'tron.transactions_260802' doesn't exist")
 			}
@@ -84,8 +85,49 @@ func TestForEachStatsDayMissingTable(t *testing.T) {
 
 	_, _, ok = s.forEachStatsDay(
 		statsTestContext("start_date=260801&days=2"),
-		func(time.Time, string) error { return errors.New("connection refused") })
+		func(context.Context, time.Time, string) error { return errors.New("connection refused") })
 	if ok {
 		t.Fatal("non-1146 error must abort with ok=false")
+	}
+}
+
+// TestForEachStatsDayStopsOnContextCancel ensures a disconnected or timed-out
+// client halts the multi-day loop immediately without writing an error body or
+// visiting subsequent days.
+func TestForEachStatsDayStopsOnContextCancel(t *testing.T) {
+	s := &Server{}
+
+	// 1. Pre-canceled context never invokes visit and writes no response body.
+	gin.SetMode(gin.TestMode)
+	rec1 := httptest.NewRecorder()
+	c1, _ := gin.CreateTestContext(rec1)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	c1.Request = httptest.NewRequest("GET", "/x?start_date=260801&days=3", nil).WithContext(ctx1)
+
+	calls := 0
+	_, _, ok := s.forEachStatsDay(c1, func(context.Context, time.Time, string) error {
+		calls++
+		return nil
+	})
+	if ok || calls != 0 || rec1.Body.Len() != 0 {
+		t.Fatalf("pre-canceled: ok=%v calls=%d body=%q, want false 0 empty", ok, calls, rec1.Body.String())
+	}
+
+	// 2. Context canceled during day 1 stops before day 2 even if visit returns
+	// nil or context.Canceled.
+	rec2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	c2.Request = httptest.NewRequest("GET", "/x?start_date=260801&days=3", nil).WithContext(ctx2)
+
+	calls = 0
+	_, _, ok = s.forEachStatsDay(c2, func(ctx context.Context, _ time.Time, _ string) error {
+		calls++
+		cancel2()
+		return ctx.Err()
+	})
+	if ok || calls != 1 || rec2.Body.Len() != 0 {
+		t.Fatalf("mid-cancel: ok=%v calls=%d body=%q, want false 1 empty", ok, calls, rec2.Body.String())
 	}
 }

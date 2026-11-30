@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -19,8 +21,9 @@ const maxDailyStatsDays = 7
 // forEachStatsDay iterates the [start_date, start_date+days) window, invoking
 // visit once per day. Days whose backing tables are missing (outside the
 // retention window) are collected into the returned missing list instead of
-// failing the whole request; any other error aborts and is reported.
-func (s *Server) forEachStatsDay(c *gin.Context, visit func(date time.Time, day string) error) (days int, missing []string, ok bool) {
+// failing the whole request; client cancellation aborts immediately without
+// advancing to subsequent days; any other error aborts and is reported.
+func (s *Server) forEachStatsDay(c *gin.Context, visit func(ctx context.Context, date time.Time, day string) error) (days int, missing []string, ok bool) {
 	startDate, days, prepared := prepareStartDateAndDays(c, yesterday(), 1)
 	if !prepared {
 		return 0, nil, false
@@ -32,10 +35,17 @@ func (s *Server) forEachStatsDay(c *gin.Context, visit func(date time.Time, day 
 		days = maxDailyStatsDays
 	}
 
+	ctx := c.Request.Context()
 	for i := 0; i < days; i++ {
+		if ctx.Err() != nil {
+			return 0, nil, false
+		}
 		date := startDate.AddDate(0, 0, i)
 		day := date.Format("2006-01-02")
-		if err := visit(date, day); err != nil {
+		if err := visit(ctx, date, day); err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return 0, nil, false
+			}
 			// Error 1146: table doesn't exist — the day is outside the raw-table
 			// retention window (or not yet built). Report it, keep the rest.
 			if strings.Contains(err.Error(), "1146") {
@@ -45,6 +55,9 @@ func (s *Server) forEachStatsDay(c *gin.Context, visit func(date time.Time, day 
 			c.JSON(200, gin.H{"code": 500, "error": err.Error()})
 			return 0, nil, false
 		}
+	}
+	if ctx.Err() != nil {
+		return 0, nil, false
 	}
 	return days, missing, true
 }
@@ -66,8 +79,8 @@ func (s *Server) tokenAmountStats(c *gin.Context) {
 		Buckets []database.TokenAmountBucket `json:"buckets"`
 	}
 	daily := make([]dayBuckets, 0)
-	days, missing, ok := s.forEachStatsDay(c, func(date time.Time, day string) error {
-		buckets, err := s.db.GetTokenAmountBucketsByDate(date, tokenAddr)
+	days, missing, ok := s.forEachStatsDay(c, func(ctx context.Context, date time.Time, day string) error {
+		buckets, err := s.db.GetTokenAmountBucketsByDate(ctx, date, tokenAddr)
 		if err != nil {
 			return err
 		}
@@ -97,8 +110,8 @@ func (s *Server) typeFeeStats(c *gin.Context) {
 		Types []database.TypeFeeStat `json:"types"`
 	}
 	daily := make([]dayTypes, 0)
-	days, missing, ok := s.forEachStatsDay(c, func(date time.Time, day string) error {
-		stats, err := s.db.GetTypeFeeStatsByDate(date)
+	days, missing, ok := s.forEachStatsDay(c, func(ctx context.Context, date time.Time, day string) error {
+		stats, err := s.db.GetTypeFeeStatsByDate(ctx, date)
 		if err != nil {
 			return err
 		}
@@ -127,8 +140,8 @@ func (s *Server) addrActivityStats(c *gin.Context) {
 		*database.AddrActivityStat
 	}
 	daily := make([]dayActivity, 0)
-	days, missing, ok := s.forEachStatsDay(c, func(date time.Time, day string) error {
-		stat, err := s.db.GetAddrActivityByDate(date)
+	days, missing, ok := s.forEachStatsDay(c, func(ctx context.Context, date time.Time, day string) error {
+		stat, err := s.db.GetAddrActivityByDate(ctx, date)
 		if err != nil {
 			return err
 		}
@@ -157,8 +170,8 @@ func (s *Server) collectEnergyProviders(c *gin.Context) {
 		Providers []database.CollectEnergyProvider `json:"providers"`
 	}
 	daily := make([]dayProviders, 0)
-	days, missing, ok := s.forEachStatsDay(c, func(date time.Time, day string) error {
-		providers, err := s.db.GetCollectEnergyProvidersByDate(date)
+	days, missing, ok := s.forEachStatsDay(c, func(ctx context.Context, date time.Time, day string) error {
+		providers, err := s.db.GetCollectEnergyProvidersByDate(ctx, date)
 		if err != nil {
 			return err
 		}

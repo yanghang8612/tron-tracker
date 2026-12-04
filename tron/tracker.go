@@ -197,8 +197,8 @@ func (t *Tracker) doTrackBlock() {
 
 			amount := int64(tx.RawData.Contract[0].Parameter.Value["amount"].(float64))
 			txToDB.SetAmount(amount)
-			// The TRX charger should charge at least 1 TRX
-			if amount > 1_000_000 {
+			// The TRX charger should charge more than 1 TRX on a successful tx.
+			if shouldSaveTRXCharger(txInfoList[idx].Result, txToDB.Result, amount) {
 				t.db.SaveCharger(txToDB.FromAddr, txToDB.ToAddr, txToDB.Name)
 			}
 		} else if txToDB.Type == 2 {
@@ -277,14 +277,11 @@ func (t *Tracker) doTrackBlock() {
 			)
 		}
 
+		txSucceeded := txInfoList[idx].Result != "FAILED" && txToDB.Result == 1
 		for _, log := range txInfoList[idx].Logs {
-			if len(log.Topics) == 3 && log.Topics[0] == TransferTopic {
-				fromAddr := common.EncodeToBase58(log.Topics[1][24:])
-				toAddr := common.EncodeToBase58(log.Topics[2][24:])
-
-				// Filter zero value charger
-				if txToDB.FromAddr == fromAddr || common.ConvertHexToBigInt(log.Data).Int64() > 0 {
-					t.db.SaveCharger(fromAddr, toAddr, common.EncodeToBase58(log.Address))
+			if txSucceeded {
+				if fromAddr, toAddr, tokenAddr, ok := parseTRC20ChargerTransfer(log); ok {
+					t.db.SaveCharger(fromAddr, toAddr, tokenAddr)
 				}
 			}
 
@@ -342,6 +339,84 @@ func (t *Tracker) doTrackBlock() {
 		case <-time.After(1 * time.Second):
 		}
 	}
+}
+
+func shouldSaveTRXCharger(txResult string, receiptResult uint8, amount int64) bool {
+	return txResult != "FAILED" && receiptResult == 1 && amount > 1_000_000
+}
+
+func decodeTopicAddress(topicHex string) (string, bool) {
+	if len(topicHex) != 64 {
+		return "", false
+	}
+	raw, err := hex.DecodeString(topicHex)
+	if err != nil || len(raw) != 32 {
+		return "", false
+	}
+	for _, b := range raw[:12] {
+		if b != 0 {
+			return "", false
+		}
+	}
+	return common.EncodeToBase58(topicHex[24:]), true
+}
+
+func decodeContractAddress(addrHex string) (string, bool) {
+	if len(addrHex) != 40 && len(addrHex) != 42 {
+		return "", false
+	}
+	raw, err := hex.DecodeString(addrHex)
+	if err != nil {
+		return "", false
+	}
+	if len(raw) == 21 && raw[0] != 0x41 {
+		return "", false
+	}
+	if len(raw) != 20 && len(raw) != 21 {
+		return "", false
+	}
+	return common.EncodeToBase58(addrHex), true
+}
+
+// parseTRC20ChargerTransfer extracts (from, to, token) from a TRC20 Transfer
+// log when the transferred amount is strictly positive. Zero-value transfers
+// (including direct transferFrom poisoning calls) and malformed logs are
+// ignored; strict hex decoding + big.Int.SetBytes avoids int64 overflow on
+// 18-decimal token amounts and rejects non-hex or multi-word payloads.
+func parseTRC20ChargerTransfer(log types.Log) (fromAddr, toAddr, tokenAddr string, ok bool) {
+	if len(log.Topics) != 3 || log.Topics[0] != TransferTopic {
+		return "", "", "", false
+	}
+	if len(log.Data) == 0 || len(log.Data) > 64 {
+		return "", "", "", false
+	}
+	dataBytes, err := hex.DecodeString(log.Data)
+	if err != nil || len(dataBytes) == 0 {
+		return "", "", "", false
+	}
+	nonZero := false
+	for _, b := range dataBytes {
+		if b != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		return "", "", "", false
+	}
+	fromAddr, ok = decodeTopicAddress(log.Topics[1])
+	if !ok {
+		return "", "", "", false
+	}
+	toAddr, ok = decodeTopicAddress(log.Topics[2])
+	if !ok {
+		return "", "", "", false
+	}
+	tokenAddr, ok = decodeContractAddress(log.Address)
+	if !ok {
+		return "", "", "", false
+	}
+	return fromAddr, toAddr, tokenAddr, true
 }
 
 func calledContractAddress(tx types.Transaction, fallback string) string {

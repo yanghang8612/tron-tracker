@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +37,11 @@ type Server struct {
 	serverCfg *config.ServerConfig
 	defiCfg   *config.DeFiConfig
 
-	isRepairing atomic.Bool
-	isUpdating  atomic.Bool
+	isRepairing  atomic.Bool
+	isUpdating   atomic.Bool
+	repairCtx    context.Context
+	repairCancel context.CancelFunc
+	repairWG     sync.WaitGroup
 
 	logger *zap.SugaredLogger
 }
@@ -48,6 +52,7 @@ func New(db *database.RawDB, updater *google.Updater, serverCfg *config.ServerCo
 	httpsRouter := gin.Default()
 	httpsRouter.Use(cors.Default())
 
+	repairCtx, repairCancel := context.WithCancel(context.Background())
 	return &Server{
 		router: httpRouter,
 		srv: &http.Server{
@@ -55,10 +60,12 @@ func New(db *database.RawDB, updater *google.Updater, serverCfg *config.ServerCo
 			Handler: httpRouter,
 		},
 
-		db:        db,
-		updater:   updater,
-		serverCfg: serverCfg,
-		defiCfg:   defiCfg,
+		db:           db,
+		updater:      updater,
+		serverCfg:    serverCfg,
+		defiCfg:      defiCfg,
+		repairCtx:    repairCtx,
+		repairCancel: repairCancel,
 
 		logger: zap.S().Named("[api]"),
 	}
@@ -131,6 +138,10 @@ func (s *Server) Start() {
 }
 
 func (s *Server) Stop() {
+	if s.repairCancel != nil {
+		s.repairCancel()
+	}
+	s.repairWG.Wait()
 	if err := s.srv.Shutdown(context.Background()); err != nil {
 		panic(err)
 	}
@@ -147,15 +158,53 @@ func (s *Server) repairExchangesStatistic(c *gin.Context) {
 		return
 	}
 
+	s.repairWG.Add(1)
 	go func() {
-		for i := 0; i < days; i++ {
-			queryDate := startDate.AddDate(0, 0, i)
-			if err := s.db.DoExchangeStatistics(queryDate.Format("060102")); err != nil {
-				s.logger.Errorf("repair exchange stats %s: %v", queryDate.Format("060102"), err)
-			}
+		defer s.repairWG.Done()
+		defer s.isRepairing.Store(false)
+
+		baseCtx := s.repairCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithCancel(baseCtx)
+		defer cancel()
+		if dbDone := s.db.Done(); dbDone != nil {
+			go func() {
+				select {
+				case <-dbDone:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
 		}
 
-		s.isRepairing.Store(false)
+		if err := s.db.RefreshChargers(); err != nil {
+			s.logger.Errorf("refresh chargers before repair failed, aborting repair: %v", err)
+			return
+		}
+		for i := 0; i < days; i++ {
+			if ctx.Err() != nil {
+				s.logger.Warn("repair exchange stats interrupted by shutdown")
+				return
+			}
+			queryDate := startDate.AddDate(0, 0, i).Format("060102")
+			if td := s.db.TrackingDate(); td != "" && queryDate >= td {
+				s.logger.Infof("skip repair exchange stats for unfinalized date [%s] (tracking [%s])", queryDate, td)
+				continue
+			}
+			if !s.db.HasTransactionsTable(ctx, queryDate) {
+				s.logger.Infof("skip repair exchange stats for [%s]: transactions table absent", queryDate)
+				continue
+			}
+			if err := s.db.DoExchangeStatisticsContext(ctx, queryDate); err != nil {
+				if errors.Is(err, context.Canceled) {
+					s.logger.Warnf("repair exchange stats %s interrupted by shutdown", queryDate)
+					return
+				}
+				s.logger.Errorf("repair exchange stats %s: %v", queryDate, err)
+			}
+		}
 	}()
 
 	c.JSON(200, "repairing started")

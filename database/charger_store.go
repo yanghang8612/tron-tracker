@@ -195,10 +195,18 @@ func (s *ChargerStore) ApplyCharge(fromB58, toB58 string, toIsExchange bool, toE
 		// exchange NAME replaces any prior backup (mirrors db.go's single
 		// BackupAddress field), so drop a stale address backup first to keep
 		// the two side maps mutually exclusive.
-		if toExchangeName != s.names[cc.exchangeIdx] {
+		curName := s.names[cc.exchangeIdx]
+		sameExchange := strings.EqualFold(toExchangeName, curName) || common.IsSameExchange(toExchangeName, curName)
+		if !sameExchange {
 			delete(s.addrBackups, key)
 			s.confBackups[key] = s.internName(toExchangeName)
 			cc.isFake = true
+			s.chargers[key] = cc
+			s.dirty[key] = struct{}{}
+		} else if toExchangeName != curName {
+			// Canonical casing/alias was updated in db.exchanges (e.g. "Kucoin" -> "KuCoin"
+			// or "OKX" -> "Okex"). Adopt the canonical name rather than marking a false conflict.
+			cc.exchangeIdx = s.internName(toExchangeName)
 			s.chargers[key] = cc
 			s.dirty[key] = struct{}{}
 		}
@@ -207,14 +215,17 @@ func (s *ChargerStore) ApplyCharge(fromB58, toB58 string, toIsExchange bool, toE
 
 	// to is a normal address. For !isFake the key cannot be in confBackups, so
 	// addrBackups presence is exactly "has a backup".
-	if _, has := s.addrBackups[key]; !has {
-		if bk, ok := decodeAddr(toB58); ok {
-			s.addrBackups[key] = bk // first unknown counterparty address
-			s.dirty[key] = struct{}{}
-		}
+	bk, ok := decodeAddr(toB58)
+	if !ok {
 		return
 	}
-	if toB58 != encodeAddr(s.addrBackups[key]) {
+	existingBk, has := s.addrBackups[key]
+	if !has {
+		s.addrBackups[key] = bk // first unknown counterparty address
+		s.dirty[key] = struct{}{}
+		return
+	}
+	if bk != existingBk {
 		cc.isFake = true // second, different unknown address -> fake (backup stays)
 		s.chargers[key] = cc
 		s.dirty[key] = struct{}{}
@@ -636,14 +647,17 @@ func (s *ChargerStore) refreshLocked(resolve func(string) string, isExchange fun
 		}
 
 		// step 2: an address backup that has since become an exchange (db.go:278-288).
+		// Only clear addrBackups when !cc.isFake; clearing it on an already-fake
+		// charger would leave it with no backup and risk accidental un-faking on
+		// a future name normalization.
 		if bk, ok := s.addrBackups[key]; ok {
 			if exName, isEx := isExchange(bk); isEx {
-				if exName != s.names[cc.exchangeIdx] {
+				if !strings.EqualFold(exName, s.names[cc.exchangeIdx]) {
 					if !cc.isFake {
 						cc.isFake = true
 						changed = true
 					}
-				} else {
+				} else if !cc.isFake {
 					delete(s.addrBackups, key)
 					changed = true
 				}

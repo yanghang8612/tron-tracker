@@ -422,7 +422,7 @@ func (db *RawDB) BuildDailySummariesForDate(ctx context.Context, date string) er
 
 	var chargerLookup func(string) (string, bool)
 	if db.chargerStore != nil {
-		chargerLookup = db.chargerStore.Lookup
+		chargerLookup = newCanonicalChargerLookup(db.snapshotExchangeNames(), db.chargerStore.Lookup)
 	}
 
 	txBuilder := newDailyTxSummaryBuilder(chargerLookup)
@@ -561,6 +561,8 @@ func (db *RawDB) BuildDailySummariesForDate(ctx context.Context, date string) er
 		hasTotalRow = true
 	}
 
+	db.exchangeStatsMu.Lock()
+	defer db.exchangeStatsMu.Unlock()
 	return db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, m := range []interface{}{
 			&models.DailySummaryDay{},

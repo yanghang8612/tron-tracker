@@ -4,6 +4,7 @@ package database
 
 import (
 	"errors"
+	"math/big"
 	"testing"
 
 	"go.uber.org/zap"
@@ -12,7 +13,12 @@ import (
 	"gorm.io/gorm/logger"
 
 	"tron-tracker/database/models"
+	modeltypes "tron-tracker/database/models/types"
 )
+
+func mkAmount(v int64) modeltypes.BigInt {
+	return modeltypes.NewBigInt(big.NewInt(v))
+}
 
 // newFlushTestDB spins a throwaway MySQL schema and a minimal RawDB wired for
 // flush. Skips when no local MySQL (root, empty password) is available.
@@ -277,5 +283,166 @@ func TestFlushDailyStatsMissingTableNoError(t *testing.T) {
 	}
 	if db.db.Migrator().HasTable("from_stats_" + date) {
 		t.Fatal("flushDailyStats must not create stat tables when there is no transactions table")
+	}
+}
+
+func TestRollingExchangeStatsBackfillsDelayedChargerAndCleansFake(t *testing.T) {
+	db := newFlushTestDB(t)
+
+	const (
+		depositDay = "261128" // Day D: user deposits to new charger before first sweep
+		sweepDay   = "261130" // Day D+2: new charger sweeps to hot wallet; fake charger is debunked
+	)
+
+	hotWallet := addrN(100)
+	delayedCharger := addrN(101)
+	fakeCharger := addrN(102)
+	userA := addrN(110)
+	userB := addrN(111)
+	energyProvider := addrN(120)
+
+	db.exchanges[hotWallet] = &models.Exchange{Address: hotWallet, Name: "Binance", OriginName: "Binance Hot"}
+	// On depositDay, fakeCharger is mistakenly recognized as a Binance charger,
+	// whereas delayedCharger has NOT yet swept to hotWallet so it is unknown.
+	db.chargerStore.ApplyCharge(fakeCharger, hotWallet, true, "Binance")
+	db.chargerStore.FlushDirty()
+
+	seedTxs(t, db, depositDay, []*models.Transaction{
+		// UserA deposits 50 USDT to delayedCharger (will be missed on Day D flush).
+		{Type: 31, Name: USDT, OwnerAddr: userA, FromAddr: userA, ToAddr: delayedCharger, Amount: mkAmount(50_000_000), Fee: 13_000_000, EnergyTotal: 65000, Result: 1},
+		// Exchange activates delayedCharger with 1 sun TRX (will be misclassified as Withdraw on Day D flush).
+		{Type: 1, Name: "TRX", OwnerAddr: hotWallet, FromAddr: hotWallet, ToAddr: delayedCharger, Amount: mkAmount(1), Fee: 1_100_000, Result: 1},
+		// Energy provider delegates ENERGY to delayedCharger (will be missed in daily_collect_energy_providers on Day D).
+		{Type: 157, Name: "", OwnerAddr: energyProvider, FromAddr: "", ToAddr: delayedCharger, Amount: mkAmount(500_000_000), Result: 1},
+		// UserB sends 20 USDT to fakeCharger (falsely counted as Charge on Day D).
+		{Type: 31, Name: USDT, OwnerAddr: userB, FromAddr: userB, ToAddr: fakeCharger, Amount: mkAmount(20_000_000), Fee: 6_000_000, EnergyTotal: 32000, Result: 1},
+		// delayedCharger has an outbound tx on Day D (to verify charger_active_count refresh on from_stats_D).
+		{Type: 1, Name: "TRX", OwnerAddr: delayedCharger, FromAddr: delayedCharger, ToAddr: addrN(130), Amount: mkAmount(100), Fee: 0, Result: 1},
+	})
+
+	if err := db.flushDailyStats(depositDay); err != nil {
+		t.Fatalf("flushDailyStats(%s): %v", depositDay, err)
+	}
+
+	// Preserve a "Special" row written by countForDate across rolling recomputations.
+	special := models.NewExchangeStatistic(depositDay, "Binance", "Special")
+	special.WithdrawTxCount = 1
+	if err := db.db.Create(special).Error; err != nil {
+		t.Fatalf("seed Special row: %v", err)
+	}
+
+	var before models.ExchangeStatistic
+	db.db.Where("date = ? AND name = ? AND token = ?", depositDay, "Binance", "_").Take(&before)
+	if before.ChargeTxCount != 1 || before.ChargeFee != 6_000_000 {
+		t.Fatalf("before rolling refresh: expect only fakeCharger charge (1, 6M), got count=%d fee=%d", before.ChargeTxCount, before.ChargeFee)
+	}
+	if before.WithdrawTxCount != 1 || before.ActivationTxCount != 0 {
+		t.Fatalf("before rolling refresh: expect activation misclassified as withdraw, got withdraw=%d activation=%d", before.WithdrawTxCount, before.ActivationTxCount)
+	}
+	var beforeProviders int64
+	db.db.Model(&models.DailyCollectEnergyProvider{}).Where("tx_date = ?", depositDay).Count(&beforeProviders)
+	if beforeProviders != 0 {
+		t.Fatalf("before rolling refresh: expected 0 energy providers, got %d", beforeProviders)
+	}
+	var beforeActivity models.DailyAddrActivityStat
+	db.db.Where("tx_date = ?", depositDay).Take(&beforeActivity)
+	if beforeActivity.ChargerActiveCount != 0 {
+		t.Fatalf("before rolling refresh: expected charger_active_count=0, got %d", beforeActivity.ChargerActiveCount)
+	}
+
+	// Day D+2: delayedCharger finally sweeps to Binance hot wallet, while
+	// fakeCharger sends to two unrelated non-exchange addresses and becomes fake.
+	db.SaveCharger(delayedCharger, hotWallet, USDT)
+	db.SaveCharger(fakeCharger, addrN(140), USDT)
+	db.SaveCharger(fakeCharger, addrN(141), USDT)
+	db.chargerStore.FlushDirty()
+
+	seedTxs(t, db, sweepDay, []*models.Transaction{
+		{Type: 31, Name: USDT, OwnerAddr: delayedCharger, FromAddr: delayedCharger, ToAddr: hotWallet, Amount: mkAmount(50_000_000), Fee: 6_000_000, Result: 1},
+	})
+	if err := db.flushDailyStats(sweepDay); err != nil {
+		t.Fatalf("flushDailyStats(%s): %v", sweepDay, err)
+	}
+
+	// Rolling refresh anchored at sweepDay covers depositDay (offset 2) and skips missing dates cleanly.
+	if err := db.RefreshRecentExchangeStatistics(t.Context(), sweepDay); err != nil {
+		t.Fatalf("RefreshRecentExchangeStatistics(%s): %v", sweepDay, err)
+	}
+
+	var after models.ExchangeStatistic
+	if err := db.db.Where("date = ? AND name = ? AND token = ?", depositDay, "Binance", "_").Take(&after).Error; err != nil {
+		t.Fatalf("query refreshed exchange_statistics: %v", err)
+	}
+	if after.ChargeTxCount != 1 || after.ChargeFee != 13_000_000 || after.ChargeAmount.String() != "50000000" {
+		t.Fatalf("after rolling refresh: expect delayedCharger charge (1, 13M, 50M) and fake removed, got %+v", after)
+	}
+	if after.WithdrawTxCount != 0 || after.ActivationTxCount != 1 || after.ActivationFee != 1_100_000 {
+		t.Fatalf("after rolling refresh: expect activation fixed (withdraw=0, act=1/1.1M), got withdraw=%d act=%d/%d",
+			after.WithdrawTxCount, after.ActivationTxCount, after.ActivationFee)
+	}
+
+	var afterProviders []models.DailyCollectEnergyProvider
+	db.db.Where("tx_date = ?", depositDay).Find(&afterProviders)
+	if len(afterProviders) != 1 || afterProviders[0].Exchange != "Binance" || afterProviders[0].Provider != energyProvider || afterProviders[0].DelegatedAmount != "500000000" {
+		t.Fatalf("after rolling refresh: daily_collect_energy_providers = %+v", afterProviders)
+	}
+
+	var afterActivity models.DailyAddrActivityStat
+	db.db.Where("tx_date = ?", depositDay).Take(&afterActivity)
+	if afterActivity.ChargerActiveCount != 1 {
+		t.Fatalf("after rolling refresh: charger_active_count = %d, want 1", afterActivity.ChargerActiveCount)
+	}
+
+	var specialCount int64
+	db.db.Model(&models.ExchangeStatistic{}).Where("date = ? AND token = ?", depositDay, "Special").Count(&specialCount)
+	if specialCount != 1 {
+		t.Fatalf("Special row was wiped by rolling refresh: count=%d", specialCount)
+	}
+}
+
+func TestDoExchangeStatisticsGuardsAndLock(t *testing.T) {
+	db := newFlushTestDB(t)
+	const day = "261125"
+	db.setTrackingDate("261126")
+	seedTxs(t, db, day, []*models.Transaction{
+		mkTx(1, "A", "A", "B", "TRX", 2_000_000, 100),
+	})
+
+	// 1. Rejects unfinalized date >= trackingDate.
+	if err := db.DoExchangeStatisticsContext(t.Context(), "261126"); err == nil {
+		t.Fatal("expected error for active trackingDate")
+	}
+
+	// 2. Rejects nil chargerStore rather than wiping charger-dependent stats.
+	savedStore := db.chargerStore
+	db.chargerStore = nil
+	if err := db.DoExchangeStatisticsContext(t.Context(), day); err == nil {
+		t.Fatal("expected error when chargerStore is nil")
+	}
+	db.chargerStore = savedStore
+
+	// 3. Respects per-date MySQL advisory lock (FlushLockName) against concurrent workers.
+	err := db.withDateFlushLock(t.Context(), day, func() error {
+		if lockErr := db.DoExchangeStatisticsContext(t.Context(), day); lockErr == nil {
+			t.Fatal("DoExchangeStatisticsContext must fail when per-date advisory lock is held")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. NULL-safe delete removes legacy token IS NULL rows while preserving Special rows.
+	if err := db.db.Exec("INSERT INTO exchange_statistics (date, name, token, total_fee) VALUES (?, 'Binance', NULL, 999), (?, 'Binance', 'Special', 777)", day, day).Error; err != nil {
+		t.Fatalf("seed null/special rows: %v", err)
+	}
+	if err := db.DoExchangeStatisticsContext(t.Context(), day); err != nil {
+		t.Fatalf("DoExchangeStatisticsContext: %v", err)
+	}
+	var nullCount, specialCount int64
+	db.db.Table("exchange_statistics").Where("date = ? AND token IS NULL", day).Count(&nullCount)
+	db.db.Table("exchange_statistics").Where("date = ? AND token = 'Special'", day).Count(&specialCount)
+	if nullCount != 0 || specialCount != 1 {
+		t.Fatalf("expected null rows cleaned (0) and Special preserved (1), got null=%d special=%d", nullCount, specialCount)
 	}
 }

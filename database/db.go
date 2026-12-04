@@ -32,7 +32,7 @@ const USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 type RawDB struct {
 	db                 *gorm.DB
 	cfg                config.DBConfig
-	exchangeMu         sync.Mutex
+	exchangeMu         sync.RWMutex
 	exchanges          map[string]*models.Exchange
 	exchangesUpdatedAt time.Time
 	exchangesRetryAt   time.Time
@@ -44,6 +44,8 @@ type RawDB struct {
 	isTableMigrated      map[string]bool
 	tableLock            sync.Mutex
 	statsLock            sync.Mutex
+	exchangeStatsMu      sync.Mutex
+	trackingDateMu       sync.RWMutex
 	chargerStore         *ChargerStore
 
 	trackingDate string
@@ -234,6 +236,12 @@ func New(cfg *config.DBConfig) *RawDB {
 	return rawDB
 }
 
+// RefreshChargers flushes dirty chargers, normalizes exchange names, and
+// reconciles backup addresses against the latest exchange metadata.
+func (db *RawDB) RefreshChargers() error {
+	return db.refreshChargers()
+}
+
 func (db *RawDB) refreshChargers() error {
 	db.logger.Info("Start refreshing chargers")
 	db.exchangeMu.Lock()
@@ -374,16 +382,45 @@ func (db *RawDB) Report() {
 }
 
 func (db *RawDB) IsExchange(addr string) bool {
+	db.exchangeMu.RLock()
+	defer db.exchangeMu.RUnlock()
 	_, ok := db.exchanges[addr]
 	return ok
 }
 
 func (db *RawDB) GetExchange(addr string) *models.Exchange {
-	return db.exchanges[addr]
+	db.exchangeMu.RLock()
+	defer db.exchangeMu.RUnlock()
+	if ex := db.exchanges[addr]; ex != nil {
+		cp := *ex
+		return &cp
+	}
+	return nil
 }
 
 func (db *RawDB) GetExchanges() map[string]*models.Exchange {
-	return db.exchanges
+	db.exchangeMu.RLock()
+	defer db.exchangeMu.RUnlock()
+	snapshot := make(map[string]*models.Exchange, len(db.exchanges))
+	for addr, ex := range db.exchanges {
+		if ex != nil {
+			cp := *ex
+			snapshot[addr] = &cp
+		}
+	}
+	return snapshot
+}
+
+func (db *RawDB) snapshotExchangeNames() map[string]string {
+	db.exchangeMu.RLock()
+	defer db.exchangeMu.RUnlock()
+	exchanges := make(map[string]string, len(db.exchanges))
+	for addr, exchange := range db.exchanges {
+		if exchange != nil {
+			exchanges[addr] = exchange.Name
+		}
+	}
+	return exchanges
 }
 
 func (db *RawDB) AddOrOverrideExchange(addr, name string) {
@@ -408,6 +445,32 @@ func (db *RawDB) AddOrOverrideExchange(addr, name string) {
 		db.db.Create(exchangeToSave)
 		db.exchanges[addr] = exchangeToSave
 	}
+}
+
+// TrackingDate returns the active UTC tracking date (YYMMDD) safely across goroutines.
+func (db *RawDB) TrackingDate() string {
+	db.trackingDateMu.RLock()
+	defer db.trackingDateMu.RUnlock()
+	return db.trackingDate
+}
+
+func (db *RawDB) setTrackingDate(date string) {
+	db.trackingDateMu.Lock()
+	db.trackingDate = date
+	db.trackingDateMu.Unlock()
+}
+
+// Done returns a channel closed when RawDB begins shutting down (may be nil in tests).
+func (db *RawDB) Done() <-chan struct{} {
+	return db.quitCh
+}
+
+// HasTransactionsTable reports whether transactions_<date> exists in MySQL.
+func (db *RawDB) HasTransactionsTable(ctx context.Context, date string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.db.WithContext(ctx).Migrator().HasTable("transactions_" + date)
 }
 
 func (db *RawDB) GetLastTrackedBlockNum() uint {
@@ -2013,16 +2076,23 @@ func (db *RawDB) SaveCharger(from, to, token string) {
 		return
 	}
 
+	// Resolve exchange membership under RLock and release before acquiring
+	// chargerStore.mu to keep lock ordering strictly exchangeMu -> chargerStore.mu.
+	db.exchangeMu.RLock()
+	_, fromIsExchange := db.exchanges[from]
+	toExchange := db.exchanges[to]
+	toIsExchange := toExchange != nil
+	toName := ""
+	if toIsExchange {
+		toName = toExchange.Name
+	}
+	db.exchangeMu.RUnlock()
+
 	// Filter exchange address
-	if db.IsExchange(from) {
+	if fromIsExchange {
 		return
 	}
 
-	toIsExchange := db.IsExchange(to)
-	toName := ""
-	if toIsExchange {
-		toName = db.GetExchange(to).Name
-	}
 	db.chargerStore.ApplyCharge(from, to, toIsExchange, toName)
 
 	if db.chargerStore.DirtyLen() >= 200 {
@@ -2035,7 +2105,8 @@ func (db *RawDB) SaveTransactions(transactions []*models.Transaction) error {
 		return nil
 	}
 
-	dbName := "transactions_" + db.trackingDate
+	trackingDate := db.TrackingDate()
+	dbName := "transactions_" + trackingDate
 	if db.createTxTableIfNotExist(dbName) {
 		db.ensureIndex(dbName, txAmountIndexName, txAmountIndexCols)
 	}
@@ -2051,7 +2122,7 @@ func (db *RawDB) SaveTransactions(transactions []*models.Transaction) error {
 				tx.Height, tx.Index, tx.Amount.String(), err)
 		}
 		resourceTxs = append(resourceTxs, &models.ResourceTransaction{
-			TxDate:    db.trackingDate,
+			TxDate:    trackingDate,
 			Height:    tx.Height,
 			Index:     tx.Index,
 			Type:      tx.Type,
@@ -2083,10 +2154,11 @@ func (db *RawDB) BackfillResourceTransactions(start time.Time, days int) error {
 	if days < 1 {
 		return fmt.Errorf("days must be positive")
 	}
+	curTrackingDate := db.TrackingDate()
 	for i := 0; i < days; i++ {
 		date := start.AddDate(0, 0, i).Format("060102")
-		if db.trackingDate != "" && date >= db.trackingDate {
-			return fmt.Errorf("date %s is not finalized (tracking date %s)", date, db.trackingDate)
+		if curTrackingDate != "" && date >= curTrackingDate {
+			return fmt.Errorf("date %s is not finalized (tracking date %s)", date, curTrackingDate)
 		}
 		if err := db.backfillResourceTransactionsForDate(date); err != nil {
 			return err
@@ -2214,12 +2286,13 @@ func (db *RawDB) SetLastTrackedBlock(block *types.Block) {
 	db.updateExchanges()
 
 	trackingDate := generateDate(block.BlockHeader.RawData.Timestamp)
-	if db.trackingDate == "" {
-		db.trackingDate = trackingDate
-	} else if db.trackingDate != trackingDate {
+	curTrackingDate := db.TrackingDate()
+	if curTrackingDate == "" {
+		db.setTrackingDate(trackingDate)
+	} else if curTrackingDate != trackingDate {
 		// 完成的那天交给 market-pair 深度统计（仍事件驱动）；
 		// 五类统计由游标循环扫表完成，无需在此触发。
-		db.statsCh <- db.trackingDate
+		db.statsCh <- curTrackingDate
 
 		// Persist the rollover meta BEFORE flipping db.trackingDate. SaveTransactions
 		// (called next in doTrackBlock) routes by db.trackingDate, so flipping before
@@ -2229,7 +2302,7 @@ func (db *RawDB) SetLastTrackedBlock(block *types.Block) {
 		// block is then saved under the old day's table: a one-block misattribution at
 		// worst, no duplicate, self-healing on the next rollover after restart).
 		if db.persistRolloverMeta(trackingDate, int64(block.BlockHeader.RawData.Number)) {
-			db.trackingDate = trackingDate
+			db.setTrackingDate(trackingDate)
 		}
 	}
 
@@ -2273,16 +2346,12 @@ func (db *RawDB) persistRolloverMeta(trackingDate string, blockNum int64) bool {
 func (db *RawDB) DoExchangeResourceStatistics(date string) error {
 	db.logger.Infof("Start doing exchange resource statistics for %s", date)
 
-	// Snapshot exchange addrs+names into local slices/maps so the inner
-	// loop reads stable values even if updateExchanges later rewrites
-	// db.exchanges. Note: db.exchanges itself is not lock-protected — a
-	// rare midnight collision with updateExchanges' write path could
-	// still panic. That is a pre-existing condition, not introduced here.
-	addrs := make([]string, 0, len(db.exchanges))
-	exchangeNames := make(map[string]string, len(db.exchanges))
-	for addr, ex := range db.exchanges {
+	// Snapshot exchange addrs+names under RLock so the inner loop reads stable
+	// values even if updateExchanges or AddOrOverrideExchange updates db.exchanges.
+	exchangeNames := db.snapshotExchangeNames()
+	addrs := make([]string, 0, len(exchangeNames))
+	for addr := range exchangeNames {
 		addrs = append(addrs, addr)
-		exchangeNames[addr] = ex.Name
 	}
 
 	const batchSize = 200
@@ -2483,92 +2552,6 @@ func (db *RawDB) DoTronLinkWeeklyStatistics(date time.Time, override bool) {
 	slackMessage += fmt.Sprintf("> Collect Energy: `%s`, collect energy: `%s`\n", humanize.Comma(collectFee), humanize.Comma(collectEnergy))
 	slackMessage += fmt.Sprintf("> Charge Fee: `%s`, charge energy: `%s`\n", humanize.Comma(chargeFee), humanize.Comma(chargeEnergy))
 	net.ReportTronlinkStatsToSlack(slackMessage)
-}
-
-func (db *RawDB) DoExchangeStatistics(date string) error {
-	stats, err := db.calculateExchangeStatistics(date)
-	if err != nil {
-		return err
-	}
-	return db.db.Transaction(func(tx *gorm.DB) error {
-		return replaceExchangeStatistics(tx, date, stats)
-	})
-}
-
-func (db *RawDB) calculateExchangeStatistics(date string) (map[string]map[string]*models.ExchangeStatistic, error) {
-	db.logger.Infof("Start doing exchange statistics for date [%s]", date)
-
-	db.exchangeMu.Lock()
-	exchanges := make(map[string]string, len(db.exchanges))
-	for addr, exchange := range db.exchanges {
-		exchanges[addr] = exchange.Name
-	}
-	db.exchangeMu.Unlock()
-
-	exchangeStats := make(map[string]map[string]*models.ExchangeStatistic)
-	if err := db.TraverseTransactions(date, 500, func(tx *models.Transaction) {
-		if _, ok := db.validTokens[tx.Name]; !ok ||
-			len(tx.FromAddr) == 0 || len(tx.ToAddr) == 0 {
-			return
-		}
-
-		from := tx.FromAddr
-		to := tx.ToAddr
-		token := db.validTokens[tx.Name]
-
-		chargerExchange, toIsCharger := db.isCharger(to)
-		if exchange, ok := exchanges[from]; ok {
-			if !toIsCharger || chargerExchange != exchange {
-				setExchangeStatsMap(exchangeStats, date, exchange, token)
-				exchangeStats[exchange]["_"].AddWithdraw(tx)
-				exchangeStats[exchange][token].AddWithdraw(tx)
-				return
-			}
-		}
-
-		if exchange, toIsExchange := exchanges[to]; toIsExchange {
-			if _, fromIsCharger := db.isCharger(from); fromIsCharger {
-				setExchangeStatsMap(exchangeStats, date, exchange, token)
-				exchangeStats[exchange]["_"].AddCollect(tx)
-				exchangeStats[exchange][token].AddCollect(tx)
-				return
-			}
-		}
-
-		if toIsCharger {
-			if tx.Amount.Length() < 6 {
-				if (tx.Type == 0 || tx.Type == 1) && tx.Fee >= 1e6 {
-					setExchangeStatsMap(exchangeStats, date, chargerExchange, "_")
-					exchangeStats[chargerExchange]["_"].TotalFee += tx.Fee
-					exchangeStats[chargerExchange]["_"].ActivationTxCount++
-					exchangeStats[chargerExchange]["_"].ActivationFee += tx.Fee
-				}
-				return
-			}
-
-			setExchangeStatsMap(exchangeStats, date, chargerExchange, token)
-			exchangeStats[chargerExchange]["_"].AddCharge(tx)
-			exchangeStats[chargerExchange][token].AddCharge(tx)
-		}
-	}); err != nil {
-		return nil, fmt.Errorf("traverse transactions %s: %w", date, err)
-	}
-
-	return exchangeStats, nil
-}
-
-func replaceExchangeStatistics(gdb *gorm.DB, date string, exchangeStats map[string]map[string]*models.ExchangeStatistic) error {
-	if err := gdb.Delete(&models.ExchangeStatistic{}, "date = ?", date).Error; err != nil {
-		return fmt.Errorf("delete exchange stats %s: %w", date, err)
-	}
-	for _, stats := range exchangeStats {
-		for _, stat := range stats {
-			if err := gdb.Create(stat).Error; err != nil {
-				return fmt.Errorf("create exchange stat %s: %w", date, err)
-			}
-		}
-	}
-	return nil
 }
 
 // DoExchangeStatisticsDiff runs both the previous and current classification
@@ -2884,6 +2867,16 @@ func (db *RawDB) doMarketPairDepthStatistics(day time.Time) {
 }
 
 func (db *RawDB) cacheFlushLoop() {
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	defer cancelLoop()
+	go func() {
+		select {
+		case <-db.quitCh:
+			cancelLoop()
+		case <-loopCtx.Done():
+		}
+	}()
+
 	for {
 		select {
 		case <-db.quitCh:
@@ -2891,7 +2884,7 @@ func (db *RawDB) cacheFlushLoop() {
 			db.loopWG.Done()
 			return
 		default:
-			trackingDate, errT := time.Parse("060102", db.trackingDate)
+			trackingDate, errT := time.Parse("060102", db.TrackingDate())
 			flushedDate, errF := time.Parse("060102", db.flushedDate)
 			if errT == nil && errF == nil && trackingDate.Sub(flushedDate).Hours() > 24 {
 				dateToFlush := flushedDate.AddDate(0, 0, 1).Format("060102")
@@ -2905,9 +2898,24 @@ func (db *RawDB) cacheFlushLoop() {
 					db.logger.Errorf("persist flushed_date %s failed, will retry: %v", dateToFlush, err)
 				} else {
 					db.flushedDate = dateToFlush
+					flushedDay, errD := time.Parse("060102", dateToFlush)
+					latestTracking, errLT := time.Parse("060102", db.TrackingDate())
+					if errD == nil && errLT == nil && shouldRunRollingExchangeRefresh(latestTracking, flushedDay) {
+						if err := db.RefreshRecentExchangeStatistics(loopCtx, dateToFlush); err != nil {
+							if errors.Is(err, context.Canceled) {
+								db.logger.Warnf("rolling exchange stats refresh from %s interrupted by shutdown", dateToFlush)
+							} else {
+								db.logger.Errorf("rolling exchange stats refresh from %s failed: %v", dateToFlush, err)
+								net.ReportWarningToSlack(fmt.Sprintf("rolling exchange stats refresh from %s failed: %v", dateToFlush, err), true)
+							}
+						}
+					}
 				}
 			}
-			time.Sleep(1 * time.Second)
+			select {
+			case <-db.quitCh:
+			case <-time.After(1 * time.Second):
+			}
 		}
 	}
 }
@@ -2920,7 +2928,7 @@ func (db *RawDB) countLoop() {
 			db.loopWG.Done()
 			return
 		default:
-			trackingDate, _ := time.Parse("060102", db.trackingDate)
+			trackingDate, _ := time.Parse("060102", db.TrackingDate())
 			countedDate, _ := time.Parse("060102", db.countedDate)
 
 			if trackingDate.Sub(countedDate).Hours() > 24 {
@@ -3032,16 +3040,22 @@ func (db *RawDB) countForDate(date string, isManual bool) {
 	USDTStorageStat.Date = date
 	db.db.Create(USDTStorageStat)
 
-	deleteResult = db.db.Delete(&models.ExchangeStatistic{}, "date = ? and token = ?", date, "Special")
-	if deleteResult.Error != nil {
-		db.logger.Errorf("Error deleting old ExchangeSpecialStatistic for date [%s]: %v", date, deleteResult.Error)
-	} else if deleteResult.RowsAffected > 0 {
-		db.logger.Infof("Deleted old ExchangeSpecialStatistic for date [%s], affected rows: %d", date, deleteResult.RowsAffected)
-	}
+	func() {
+		db.exchangeStatsMu.Lock()
+		defer db.exchangeStatsMu.Unlock()
+		deleteResult = db.db.Delete(&models.ExchangeStatistic{}, "date = ? and token = ?", date, "Special")
+		if deleteResult.Error != nil {
+			db.logger.Errorf("Error deleting old ExchangeSpecialStatistic for date [%s]: %v", date, deleteResult.Error)
+		} else if deleteResult.RowsAffected > 0 {
+			db.logger.Infof("Deleted old ExchangeSpecialStatistic for date [%s], affected rows: %d", date, deleteResult.RowsAffected)
+		}
 
-	for _, stats := range ExchangeSpecialStats {
-		db.db.Create(stats)
-	}
+		for _, stats := range ExchangeSpecialStats {
+			if err := db.db.Create(stats).Error; err != nil {
+				db.logger.Errorf("Error creating ExchangeSpecialStatistic for date [%s]: %v", date, err)
+			}
+		}
+	}()
 
 	if !isManual {
 		db.db.Model(&models.Meta{}).Where(models.Meta{Key: models.CountedDateKey}).Update("val", date)
@@ -3318,7 +3332,7 @@ const (
 )
 
 func (db *RawDB) reconcileTxCompression(dynamicDays, hotDays, maxTables int) {
-	_, _ = reconcileTxCompressionDB(context.Background(), db.db, db.logger, dynamicDays, hotDays, db.trackingDate, maxTables, 0)
+	_, _ = reconcileTxCompressionDB(context.Background(), db.db, db.logger, dynamicDays, hotDays, db.TrackingDate(), maxTables, 0)
 }
 
 func shouldDropFromStatsIndex(indexName, suffix, cutoff string, summaryDone bool) bool {

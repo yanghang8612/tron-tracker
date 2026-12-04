@@ -291,23 +291,27 @@ func (db *RawDB) flushDailyStatsLocked(gdb *gorm.DB, date, spoolDir string) erro
 	if err != nil {
 		return err
 	}
-	if err := gdb.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Delete(&models.FeeStatistic{}, "date = ?", date).Error; err != nil {
-			return fmt.Errorf("delete fee stats %s: %w", date, err)
-		}
-		if err := tx.Create(totals.fee).Error; err != nil {
-			return fmt.Errorf("write fee stats %s: %w", date, err)
-		}
-		if totals.from != nil {
-			if err := tx.Where("tx_date = ?", date).Delete(&models.DailyTotalStatistic{}).Error; err != nil {
-				return fmt.Errorf("delete daily total stats %s: %w", date, err)
+	if err := func() error {
+		db.exchangeStatsMu.Lock()
+		defer db.exchangeStatsMu.Unlock()
+		return gdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Delete(&models.FeeStatistic{}, "date = ?", date).Error; err != nil {
+				return fmt.Errorf("delete fee stats %s: %w", date, err)
 			}
-			if err := tx.Create(models.NewDailyTotalStatistic(date, totals.from)).Error; err != nil {
-				return fmt.Errorf("write daily total stats %s: %w", date, err)
+			if err := tx.Create(totals.fee).Error; err != nil {
+				return fmt.Errorf("write fee stats %s: %w", date, err)
 			}
-		}
-		return replaceExchangeStatistics(tx, date, exchangeStats)
-	}); err != nil {
+			if totals.from != nil {
+				if err := tx.Where("tx_date = ?", date).Delete(&models.DailyTotalStatistic{}).Error; err != nil {
+					return fmt.Errorf("delete daily total stats %s: %w", date, err)
+				}
+				if err := tx.Create(models.NewDailyTotalStatistic(date, totals.from)).Error; err != nil {
+					return fmt.Errorf("write daily total stats %s: %w", date, err)
+				}
+			}
+			return replaceExchangeStatistics(tx, date, exchangeStats)
+		})
+	}(); err != nil {
 		return err
 	}
 	if err := publishDailyStatsTables(gdb, date); err != nil {

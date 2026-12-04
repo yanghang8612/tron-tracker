@@ -362,6 +362,125 @@ func TestRefreshSettlesCanonicalNamesBeforeComparingBackups(t *testing.T) {
 	}
 }
 
+func TestApplyChargeCasePromotionAndAliasDoNotFake(t *testing.T) {
+	s := newTestStore()
+	c := addrN(1)
+	ex1 := addrN(100)
+	ex2 := addrN(101)
+	key, _ := decodeAddr(c)
+
+	s.ApplyCharge(c, ex1, true, "Kucoin")
+	// Exchange registry promotes canonical casing from "Kucoin" -> "KuCoin"
+	// before midnight refreshChargers runs.
+	s.ApplyCharge(c, ex2, true, "KuCoin")
+
+	v, ok := s.Get(c)
+	if !ok || v.IsFake || v.ExchangeName != "KuCoin" || v.BackupAddress != "" {
+		t.Fatalf("case promotion must adopt canonical name without faking: got %+v ok=%v", v, ok)
+	}
+	if _, hasConf := s.confBackups[key]; hasConf {
+		t.Fatal("case promotion must not populate confBackups")
+	}
+
+	// Alias ("OKX" vs "Okex") must also adopt canonical name rather than faking.
+	cAlias := addrN(2)
+	s.ApplyCharge(cAlias, ex1, true, "OKX")
+	s.ApplyCharge(cAlias, ex2, true, "Okex")
+	if va, _ := s.Get(cAlias); va.IsFake || va.ExchangeName != "Okex" || va.BackupAddress != "" {
+		t.Fatalf("alias promotion must not fake: got %+v", va)
+	}
+
+	// Malformed non-exchange destination must be ignored rather than faking an existing charger.
+	s.ApplyCharge(c, addrN(50), false, "") // sets addrBackups
+	s.ApplyCharge(c, "not-a-valid-address", false, "")
+	if vm, _ := s.Get(c); vm.IsFake || vm.BackupAddress != addrN(50) {
+		t.Fatalf("malformed destination must not fake charger: got %+v", vm)
+	}
+}
+
+func TestRefreshDoesNotRetroactivelyUnfakeHistoricalConfBackup(t *testing.T) {
+	s := newTestStore()
+	cCase := addrN(1)
+	cAlias := addrN(2)
+	kCase, _ := decodeAddr(cCase)
+	kAlias, _ := decodeAddr(cAlias)
+
+	// Historical fake rows stopped being observed by ApplyCharge after isFake=true,
+	// so refreshLocked must NOT retroactively un-fake them.
+	s.chargers[kCase] = compactCharger{exchangeIdx: s.internName("Kucoin"), isFake: true}
+	s.confBackups[kCase] = s.internName("KuCoin")
+
+	s.chargers[kAlias] = compactCharger{exchangeIdx: s.internName("Okex"), isFake: true}
+	s.confBackups[kAlias] = s.internName("OKX")
+
+	resolve := func(n string) string {
+		if n == "Kucoin" {
+			return "KuCoin"
+		}
+		return n
+	}
+	isExchange := func([20]byte) (string, bool) { return "", false }
+	if err := s.refreshLocked(resolve, isExchange, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	if v, _ := s.Get(cCase); !v.IsFake || v.ExchangeName != "KuCoin" || v.BackupAddress != "KuCoin" {
+		t.Fatalf("historical confBackup must stay fake, got %+v", v)
+	}
+	if v, _ := s.Get(cAlias); !v.IsFake || v.BackupAddress != "OKX" {
+		t.Fatalf("historical alias confBackup must stay fake, got %+v", v)
+	}
+}
+
+func TestRefreshDoesNotClearAddrBackupOnAlreadyFakeCharger(t *testing.T) {
+	s := newTestStore()
+	c := addrN(1)
+	bk := addrN(2)
+	key, _ := decodeAddr(c)
+	bkKey, _ := decodeAddr(bk)
+
+	s.chargers[key] = compactCharger{exchangeIdx: s.internName("Kucoin"), isFake: true}
+	s.addrBackups[key] = bkKey
+
+	resolve := func(n string) string { return n }
+	isExchange := func(k [20]byte) (string, bool) {
+		if k == bkKey {
+			return "Kucoin", true
+		}
+		return "", false
+	}
+	if err := s.refreshLocked(resolve, isExchange, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Get(c); !v.IsFake || v.BackupAddress != bk {
+		t.Fatalf("already-fake charger must retain addrBackup to prevent accidental future unfaking, got %+v", v)
+	}
+}
+
+func TestRefreshBackupBecameSameExchangeCaseInsensitive(t *testing.T) {
+	s := newTestStore()
+	c := addrN(1)
+	bk := addrN(2)
+	key, _ := decodeAddr(c)
+	bkKey, _ := decodeAddr(bk)
+	s.chargers[key] = compactCharger{exchangeIdx: s.internName("kucoin"), isFake: false}
+	s.addrBackups[key] = bkKey
+
+	resolve := func(n string) string { return n }
+	isExchange := func(k [20]byte) (string, bool) {
+		if k == bkKey {
+			return "KuCoin", true
+		}
+		return "", false
+	}
+	if err := s.refreshLocked(resolve, isExchange, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Get(c); v.IsFake || v.BackupAddress != "" {
+		t.Fatalf("same-exchange backup with different casing must clear without faking, got %+v", v)
+	}
+}
+
 func TestConcurrentAccess(t *testing.T) {
 	// Exercises the lock under -race: concurrent writers (ApplyCharge) and
 	// readers (Lookup/Get). ApplyCharge does not touch the DB, so a nil db is fine.

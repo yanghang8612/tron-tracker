@@ -133,3 +133,57 @@ func TestExchangeRefreshPartialUnnamedRowsPreserveCacheAndDoNotCreateUnnamedExch
 		t.Fatalf("expected one bounded unnamed-row warning; got %+v", logs.All())
 	}
 }
+
+func TestExchangeRefreshCurrentSchemaDetectsConflictsAndNormalizesAliases(t *testing.T) {
+	gdb, err := gorm.Open(mysql.New(mysql.Config{DSN: "test:test@tcp(127.0.0.1:3306)/unused", SkipInitializeWithVersion: true}), &gorm.Config{DryRun: true, DisableAutomaticPing: true, SkipDefaultTransaction: true, Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zapcore.DebugLevel)
+	db := &RawDB{
+		db: gdb,
+		exchanges: map[string]*models.Exchange{
+			"aMask": {ID: 1, Address: "aMask", Name: "MaskEX", OriginName: "MaskEX"},
+			"aUPay": {ID: 2, Address: "aUPay", Name: "UPay", OriginName: "UPay Hot Wallet 1"},
+		},
+		logger: zap.New(core).Sugar(),
+	}
+
+	db.updateExchangesAt(time.Now(), func() (*models.Exchanges, error) {
+		return &models.Exchanges{Val: []*models.Exchange{
+			// Upstream changed brand on existing address in current schema (OriginName == "")
+			{Address: "aMask", Name: "UEEx Hot Wallet 40"},
+			// Same-exchange rename on existing address in current schema preserves cached OriginName cleanly
+			{Address: "aUPay", Name: "UPay SG 1"},
+			// New addresses with split suffixes / aliases normalize to canonical names
+			{Address: "aUPayNew", Name: "UPay Business 13"},
+			{Address: "aAnWinW", Name: "AnWin Withdrawal 2"},
+			{Address: "aBot", Name: "001k bot"},
+			{Address: "aBinUS", Name: "Binance.US"},
+			// Punctuation-only name must not be inserted
+			{Address: "aJunk", Name: ":-."},
+		}}, nil
+	})
+
+	if db.exchanges["aMask"].Name != "MaskEX" {
+		t.Fatalf("cross-exchange conflict should preserve cached name, got %q", db.exchanges["aMask"].Name)
+	}
+	if logs.FilterMessageSnippet("conflicting origin names").Len() != 1 {
+		t.Fatalf("expected conflict warning for MaskEX -> UEEx, got %+v", logs.All())
+	}
+	if db.exchanges["aUPay"].OriginName != "UPay Hot Wallet 1" || db.exchanges["aUPayNew"].Name != "UPay" {
+		t.Fatalf("UPay merge failed: old=%+v new=%+v", db.exchanges["aUPay"], db.exchanges["aUPayNew"])
+	}
+	if db.exchanges["aAnWinW"].Name != "AnWin" {
+		t.Fatalf("AnWin Withdrawal = %q, want AnWin", db.exchanges["aAnWinW"].Name)
+	}
+	if db.exchanges["aBot"].Name != "001k.bot" {
+		t.Fatalf("001k bot = %q, want 001k.bot", db.exchanges["aBot"].Name)
+	}
+	if db.exchanges["aBinUS"].Name != "Binance US" {
+		t.Fatalf("Binance.US = %q, want Binance US", db.exchanges["aBinUS"].Name)
+	}
+	if _, exists := db.exchanges["aJunk"]; exists {
+		t.Fatalf("punctuation-only exchange was inserted: %+v", db.exchanges["aJunk"])
+	}
+}

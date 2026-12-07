@@ -11,6 +11,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"tron-tracker/common"
 	"tron-tracker/database/models"
 	modeltypes "tron-tracker/database/models/types"
 )
@@ -64,23 +65,34 @@ func newCanonicalChargerLookup(exchanges map[string]string, raw func(string) (st
 	}
 	canonical := make(map[string]string, len(exchanges))
 	for _, name := range exchanges {
-		canonical[strings.ToLower(name)] = name
+		trimmed := common.TrimExchangeName(name)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if preferCanonicalExchangeName(trimmed, canonical[low]) {
+			canonical[low] = trimmed
+		}
 	}
 	return func(addr string) (string, bool) {
 		// An address that has been promoted into db.exchanges must never also
 		// be classified as a charger (e.g. preventing hot-to-hot rebalances
 		// from being counted as Charge).
-		if _, isEx := exchanges[addr]; isEx {
+		if exName, isEx := exchanges[addr]; isEx && strings.TrimSpace(exName) != "" {
 			return "", false
 		}
 		name, ok := raw(addr)
 		if !ok {
 			return "", false
 		}
-		if canon, found := canonical[strings.ToLower(name)]; found {
+		trimmed := common.TrimExchangeName(name)
+		if trimmed == "" {
+			return "", false
+		}
+		if canon, found := canonical[strings.ToLower(trimmed)]; found {
 			return canon, true
 		}
-		return name, true
+		return trimmed, true
 	}
 }
 

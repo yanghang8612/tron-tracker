@@ -230,6 +230,7 @@ func New(cfg *config.DBConfig) *RawDB {
 	}
 
 	rawDB.loadExchanges()
+	rawDB.reconcileCountedWeek()
 	rawDB.chargerStore = NewChargerStore(db, rawDB.logger)
 	rawDB.chargerStore.Load()
 
@@ -249,6 +250,9 @@ func (db *RawDB) refreshChargers() error {
 
 	exchanges := make(map[[20]byte]*models.Exchange, len(db.exchanges))
 	for addr, exchange := range db.exchanges {
+		if exchange == nil || strings.TrimSpace(exchange.Name) == "" {
+			continue
+		}
 		if key, ok := decodeAddr(addr); ok {
 			exchanges[key] = exchange
 		}
@@ -282,7 +286,16 @@ func (db *RawDB) loadExchanges() {
 
 		db.logger.Info("Start building exchanges map")
 		for _, exchange := range exchanges {
-			newName := common.TrimExchangeName(exchange.OriginName)
+			rawName := strings.TrimSpace(exchange.OriginName)
+			if rawName == "" {
+				rawName = strings.TrimSpace(exchange.Name)
+			}
+			newName := common.TrimExchangeName(rawName)
+			if newName == "" {
+				db.logger.Warnf("Skipping empty-name exchange row: [id=%d address=%s origin=%q name=%q]",
+					exchange.ID, exchange.Address, exchange.OriginName, exchange.Name)
+				continue
+			}
 			if exchange.Name != newName {
 				db.logger.Infof("Exchange name re-trimmed: [%s] - [%s -> %s]",
 					exchange.Address, exchange.Name, newName)
@@ -292,10 +305,17 @@ func (db *RawDB) loadExchanges() {
 			db.exchanges[exchange.Address] = exchange
 		}
 
-		// Resolve case-insensitive duplicates (e.g., "Kucoin" -> "KuCoin")
+		// Resolve case-insensitive duplicates deterministically (e.g., "Kucoin" -> "KuCoin")
+		canonical := make(map[string]string, len(db.exchanges))
 		for _, exchange := range db.exchanges {
-			resolved := db.resolveExchangeName(exchange.Name)
-			if exchange.Name != resolved {
+			low := strings.ToLower(exchange.Name)
+			if preferCanonicalExchangeName(exchange.Name, canonical[low]) {
+				canonical[low] = exchange.Name
+			}
+		}
+		for _, exchange := range db.exchanges {
+			resolved := canonical[strings.ToLower(exchange.Name)]
+			if resolved != "" && exchange.Name != resolved {
 				db.logger.Infof("Exchange name normalized: [%s] - [%s -> %s]",
 					exchange.Address, exchange.Name, resolved)
 				exchange.Name = resolved
@@ -322,32 +342,69 @@ func (db *RawDB) loadExchanges() {
 		if exchange.OriginName == "" {
 			exchange.OriginName = exchange.Name
 		}
-		exchange.Name = db.resolveExchangeName(common.TrimExchangeName(exchange.OriginName))
+		trimmed := common.TrimExchangeName(exchange.OriginName)
+		if trimmed == "" {
+			continue
+		}
+		exchange.Name = db.resolveExchangeName(trimmed)
 		db.db.Create(&exchange)
 		db.exchanges[exchange.Address] = exchange
 	}
 }
 
+// preferCanonicalExchangeName defines a deterministic total order among
+// case-insensitively equal exchange names: prefer more uppercase letters
+// (e.g. "CoinEx" over "Coinex", "XT.COM" over "XT.com"), breaking ties
+// lexicographically so canonical choice never depends on Go map iteration order.
+func preferCanonicalExchangeName(candidate, existing string) bool {
+	if existing == "" {
+		return candidate != ""
+	}
+	if candidate == "" {
+		return false
+	}
+	cu, eu := countUpper(candidate), countUpper(existing)
+	if cu != eu {
+		return cu > eu
+	}
+	return candidate < existing
+}
+
 // resolveExchangeName resolves the canonical exchange name by checking existing exchanges.
-// When a case-insensitive match is found, it prefers the form with more uppercase letters
-// (e.g., "CoinEx" over "Coinex") to preserve meaningful casing.
+// When a case-insensitive match is found, it prefers the canonical form chosen by
+// preferCanonicalExchangeName and propagates upgrades to existing entries.
 func (db *RawDB) resolveExchangeName(name string) string {
+	trimmed := common.TrimExchangeName(name)
+	if trimmed == "" {
+		return ""
+	}
+	best := ""
 	for _, e := range db.exchanges {
-		if strings.EqualFold(e.Name, name) {
-			if countUpper(name) > countUpper(e.Name) {
-				oldName := e.Name
-				for _, ex := range db.exchanges {
-					if ex.Name == oldName {
-						ex.Name = name
-					}
-				}
-				db.db.Model(&models.Exchange{}).Where("name = ?", oldName).Update("name", name)
-				return name
+		if e != nil && strings.EqualFold(e.Name, trimmed) {
+			if preferCanonicalExchangeName(e.Name, best) {
+				best = e.Name
 			}
-			return e.Name
 		}
 	}
-	return name
+	if best == "" {
+		return trimmed
+	}
+	if preferCanonicalExchangeName(trimmed, best) {
+		best = trimmed
+	}
+	upgraded := make(map[string]struct{})
+	for _, ex := range db.exchanges {
+		if ex != nil && strings.EqualFold(ex.Name, best) && ex.Name != best {
+			upgraded[ex.Name] = struct{}{}
+			ex.Name = best
+		}
+	}
+	if db.db != nil {
+		for oldName := range upgraded {
+			db.db.Model(&models.Exchange{}).Where("name = ?", oldName).Update("name", best)
+		}
+	}
+	return best
 }
 
 func countUpper(s string) int {
@@ -384,14 +441,14 @@ func (db *RawDB) Report() {
 func (db *RawDB) IsExchange(addr string) bool {
 	db.exchangeMu.RLock()
 	defer db.exchangeMu.RUnlock()
-	_, ok := db.exchanges[addr]
-	return ok
+	ex := db.exchanges[addr]
+	return ex != nil && strings.TrimSpace(ex.Name) != ""
 }
 
 func (db *RawDB) GetExchange(addr string) *models.Exchange {
 	db.exchangeMu.RLock()
 	defer db.exchangeMu.RUnlock()
-	if ex := db.exchanges[addr]; ex != nil {
+	if ex := db.exchanges[addr]; ex != nil && strings.TrimSpace(ex.Name) != "" {
 		cp := *ex
 		return &cp
 	}
@@ -403,7 +460,7 @@ func (db *RawDB) GetExchanges() map[string]*models.Exchange {
 	defer db.exchangeMu.RUnlock()
 	snapshot := make(map[string]*models.Exchange, len(db.exchanges))
 	for addr, ex := range db.exchanges {
-		if ex != nil {
+		if ex != nil && strings.TrimSpace(ex.Name) != "" {
 			cp := *ex
 			snapshot[addr] = &cp
 		}
@@ -416,7 +473,7 @@ func (db *RawDB) snapshotExchangeNames() map[string]string {
 	defer db.exchangeMu.RUnlock()
 	exchanges := make(map[string]string, len(db.exchanges))
 	for addr, exchange := range db.exchanges {
-		if exchange != nil {
+		if exchange != nil && strings.TrimSpace(exchange.Name) != "" {
 			exchanges[addr] = exchange.Name
 		}
 	}
@@ -427,6 +484,10 @@ func (db *RawDB) AddOrOverrideExchange(addr, name string) {
 	db.exchangeMu.Lock()
 	defer db.exchangeMu.Unlock()
 	resolved := db.resolveExchangeName(common.TrimExchangeName(name))
+	if resolved == "" {
+		db.logger.Warnf("Ignoring AddOrOverrideExchange with empty normalized name: [%s - %q]", addr, name)
+		return
+	}
 	if exchange, ok := db.exchanges[addr]; ok {
 		db.logger.Infof("Updated exchange name: [%s] - [%s -> %s]", addr, exchange.Name, resolved)
 
@@ -2936,8 +2997,8 @@ func (db *RawDB) countLoop() {
 				db.countForDate(dateToCount, false)
 				db.countedDate = dateToCount
 
-				if countedDate.Weekday() == time.Saturday {
-					db.countedWeek = db.countForWeek(db.countedWeek)
+				if nextStart, ok := nextCountableWeekStart(db.countedWeek, db.countedDate); ok {
+					db.countedWeek = db.countForWeek(nextStart)
 				}
 			}
 
@@ -3066,20 +3127,31 @@ func (db *RawDB) countForDate(date string, isManual bool) {
 
 func (db *RawDB) countForWeek(startDate string) string {
 	week := generateWeek(startDate)
+	weekDates := weekDatesForStart(startDate)
+	if len(weekDates) == 0 {
+		db.logger.Errorf("Invalid counted_week start date [%s], skipping weekly count", startDate)
+		return startDate
+	}
+	for _, d := range weekDates {
+		if !db.HasTransactionsTable(context.Background(), d) {
+			db.logger.Warnf("Skipping weekly count for week [%s]: table transactions_%s does not exist", week, d)
+			return startDate
+		}
+	}
+
 	db.logger.Infof("Start counting Transactions for week [%s], start date [%s]", week, startDate)
 
 	var (
-		countingDate = startDate
-		txCount      = int64(0)
-		results      = make([]*models.Transaction, 0)
-		TRXStats     = make(map[string]*models.FungibleTokenStatistic)
-		USDTStats    = make(map[string]*models.FungibleTokenStatistic)
+		txCount   = int64(0)
+		results   = make([]*models.Transaction, 0)
+		TRXStats  = make(map[string]*models.FungibleTokenStatistic)
+		USDTStats = make(map[string]*models.FungibleTokenStatistic)
 	)
 
 	TRXStats["1e0"] = models.NewFungibleTokenStatistic(week, "TRX", "1e0", nil)
 	USDTStats["1e0"] = models.NewFungibleTokenStatistic(week, "USDT", "1e0", nil)
 
-	for generateWeek(countingDate) == week {
+	for _, countingDate := range weekDates {
 		result := db.db.Table("transactions_"+countingDate).
 			Where("type = ? OR name = ?", 1, USDT).
 			FindInBatches(&results, 100, func(tx *gorm.DB, _ int) error {
@@ -3117,25 +3189,119 @@ func (db *RawDB) countForWeek(startDate string) string {
 			})
 
 		if result.Error != nil {
-			db.logger.Errorf("Counting Transactions for week [%s], error [%v]", week, result.Error)
+			db.logger.Errorf("Counting Transactions for week [%s] on [%s], error [%v]; aborting without advancing cursor", week, countingDate, result.Error)
+			return startDate
 		}
-
-		date, _ := time.Parse("060102", countingDate)
-		countingDate = date.AddDate(0, 0, 1).Format("060102")
 	}
 
-	for _, stats := range TRXStats {
-		db.db.Create(stats)
+	lastDate, _ := time.Parse("060102", weekDates[len(weekDates)-1])
+	nextWeekStart := lastDate.AddDate(0, 0, 1).Format("060102")
+
+	if err := db.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&models.FungibleTokenStatistic{}, "date = ?", week).Error; err != nil {
+			return err
+		}
+		for _, stats := range TRXStats {
+			if err := tx.Create(stats).Error; err != nil {
+				return err
+			}
+		}
+		for _, stats := range USDTStats {
+			if err := tx.Create(stats).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Model(&models.Meta{}).Where(models.Meta{Key: models.CountedWeekKey}).Update("val", nextWeekStart).Error
+	}); err != nil {
+		db.logger.Errorf("Persist weekly statistics for week [%s] failed: %v", week, err)
+		return startDate
 	}
 
-	for _, stats := range USDTStats {
-		db.db.Create(stats)
+	db.logger.Infof("Finish counting Transactions for week [%s], total counted txs [%d], next_week=[%s]", week, txCount, nextWeekStart)
+	return nextWeekStart
+}
+
+// reconcileCountedWeek heals a future-drifted meta.counted_week cursor (for
+// example when past bugs advanced counted_week past counted_date) back to the
+// Monday following the last fully counted Sunday.
+func (db *RawDB) reconcileCountedWeek() {
+	clamped, changed := clampFutureCountedWeek(db.countedWeek, db.countedDate)
+	if !changed {
+		return
 	}
+	db.logger.Warnf("Clamping future-drifted counted_week [%s -> %s] (counted_date=%s)",
+		db.countedWeek, clamped, db.countedDate)
+	db.countedWeek = clamped
+	if db.db != nil {
+		if err := db.db.Model(&models.Meta{}).Where(models.Meta{Key: models.CountedWeekKey}).Update("val", clamped).Error; err != nil {
+			db.logger.Errorf("Failed to persist clamped counted_week [%s]: %v", clamped, err)
+		}
+	}
+}
 
-	db.db.Model(&models.Meta{}).Where(models.Meta{Key: models.CountedWeekKey}).Update("val", countingDate)
-	db.logger.Infof("Finish counting Transactions for week [%s], total counted txs [%d]", week, txCount)
+// weekDatesForStart returns all YYMMDD dates in the ISO week starting at startDate.
+func weekDatesForStart(startDate string) []string {
+	ts, err := time.Parse("060102", startDate)
+	if err != nil || len(startDate) != 6 {
+		return nil
+	}
+	week := generateWeek(startDate)
+	dates := make([]string, 0, 7)
+	for cur := ts; generateWeek(cur.Format("060102")) == week; cur = cur.AddDate(0, 0, 1) {
+		dates = append(dates, cur.Format("060102"))
+		if len(dates) > 7 {
+			break
+		}
+	}
+	return dates
+}
 
-	return countingDate
+// nextMondayAfterCompletedWeek returns the Monday immediately after the last
+// completed ISO week (ending on Sunday <= countedDate).
+func nextMondayAfterCompletedWeek(countedDate string) (string, bool) {
+	cd, err := time.Parse("060102", countedDate)
+	if err != nil || len(countedDate) != 6 {
+		return "", false
+	}
+	if cd.Weekday() == time.Sunday {
+		return cd.AddDate(0, 0, 1).Format("060102"), true
+	}
+	// Days elapsed since this week's Monday (Mon=0, Tue=1, ..., Sat=5).
+	daysSinceMon := int(cd.Weekday() - time.Monday)
+	return cd.AddDate(0, 0, -daysSinceMon).Format("060102"), true
+}
+
+// clampFutureCountedWeek clamps countedWeek back to the Monday of the current
+// in-progress week whenever countedWeek has drifted into a future week.
+func clampFutureCountedWeek(countedWeek, countedDate string) (string, bool) {
+	expectedNext, ok := nextMondayAfterCompletedWeek(countedDate)
+	if !ok {
+		return countedWeek, false
+	}
+	if _, err := time.Parse("060102", countedWeek); err != nil || len(countedWeek) != 6 {
+		return expectedNext, true
+	}
+	if countedWeek > expectedNext {
+		return expectedNext, true
+	}
+	return countedWeek, false
+}
+
+// nextCountableWeekStart reports whether the ISO week starting at countedWeek
+// has fully completed (its Sunday <= countedDate) and is ready for countForWeek.
+func nextCountableWeekStart(countedWeek, countedDate string) (string, bool) {
+	dates := weekDatesForStart(countedWeek)
+	if len(dates) == 0 {
+		return "", false
+	}
+	if _, err := time.Parse("060102", countedDate); err != nil || len(countedDate) != 6 {
+		return "", false
+	}
+	weekEnd := dates[len(dates)-1]
+	if weekEnd <= countedDate {
+		return countedWeek, true
+	}
+	return "", false
 }
 
 // createTableIfNotExist migrates the table if not already done this process and
@@ -3419,7 +3585,7 @@ func generateDate(ts int64) string {
 func generateWeek(date string) string {
 	ts, _ := time.Parse("060102", date)
 	year, week := ts.ISOWeek()
-	return fmt.Sprintf("%d%2d", year, week)
+	return fmt.Sprintf("%d%02d", year, week)
 }
 
 func generateMarketPairDepthDailyKey(day time.Time) string {

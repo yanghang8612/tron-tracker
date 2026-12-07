@@ -65,9 +65,29 @@ func (db *RawDB) updateExchangesAt(now time.Time, fetch func() (*models.Exchange
 		if oldExchange, ok := db.exchanges[newExchange.Address]; ok {
 			if newExchange.OriginName == "" {
 				if oldExchange.OriginName != "" {
+					if common.IsValidExchangeName(newExchange.Name) && !common.IsSameExchange(oldExchange.OriginName, newExchange.Name) {
+						conflicts++
+						if len(conflictSamples) < 3 {
+							conflictSamples = append(conflictSamples, oldExchange.Address)
+						}
+					} else if oldExchange.Name == "" {
+						if resolved := db.resolveExchangeName(common.TrimExchangeName(oldExchange.OriginName)); resolved != "" {
+							oldExchange.Name = resolved
+							if db.db != nil {
+								db.db.Model(oldExchange).Update("name", oldExchange.Name)
+							}
+						}
+					}
 					continue
 				}
 				newExchange.OriginName = newExchange.Name
+			}
+			if !common.IsValidExchangeName(newExchange.OriginName) {
+				unnamed++
+				if len(unnamedSamples) < 3 {
+					unnamedSamples = append(unnamedSamples, newExchange.Address)
+				}
+				continue
 			}
 			if oldExchange.OriginName != newExchange.OriginName {
 				if oldExchange.OriginName != "" && !common.IsSameExchange(oldExchange.OriginName, newExchange.OriginName) {
@@ -81,8 +101,9 @@ func (db *RawDB) updateExchangesAt(now time.Time, fetch func() (*models.Exchange
 					oldExchange.Address, oldExchange.OriginName, newExchange.OriginName)
 				oldExchange.OriginName = newExchange.OriginName
 				db.db.Model(oldExchange).Update("origin_name", oldExchange.OriginName)
-				if oldExchange.Name == "" {
-					oldExchange.Name = db.resolveExchangeName(common.TrimExchangeName(oldExchange.OriginName))
+				resolved := db.resolveExchangeName(common.TrimExchangeName(oldExchange.OriginName))
+				if resolved != "" && oldExchange.Name != resolved {
+					oldExchange.Name = resolved
 					db.db.Model(oldExchange).Update("name", oldExchange.Name)
 				}
 			}
@@ -90,7 +111,15 @@ func (db *RawDB) updateExchangesAt(now time.Time, fetch func() (*models.Exchange
 			if newExchange.OriginName == "" {
 				newExchange.OriginName = newExchange.Name
 			}
-			newExchange.Name = db.resolveExchangeName(common.TrimExchangeName(newExchange.OriginName))
+			trimmed := common.TrimExchangeName(newExchange.OriginName)
+			if trimmed == "" {
+				unnamed++
+				if len(unnamedSamples) < 3 {
+					unnamedSamples = append(unnamedSamples, newExchange.Address)
+				}
+				continue
+			}
+			newExchange.Name = db.resolveExchangeName(trimmed)
 			db.db.Create(&newExchange)
 			db.exchanges[newExchange.Address] = &newExchange
 			db.logger.Infof("New exchange added: [%s - %s] - [%s]", newExchange.Address, newExchange.OriginName, newExchange.Name)

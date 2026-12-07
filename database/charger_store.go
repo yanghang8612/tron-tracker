@@ -141,7 +141,11 @@ func (s *ChargerStore) Lookup(b58 string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if cc, ok := s.chargers[key]; ok && !cc.isFake {
-		return s.names[cc.exchangeIdx], true
+		name := strings.TrimSpace(s.names[cc.exchangeIdx])
+		if name == "" {
+			return "", false
+		}
+		return name, true
 	}
 	return "", false
 }
@@ -175,6 +179,12 @@ func (s *ChargerStore) ApplyCharge(fromB58, toB58 string, toIsExchange bool, toE
 	if !ok {
 		return
 	}
+	if toIsExchange {
+		toExchangeName = strings.TrimSpace(toExchangeName)
+		if !common.IsValidExchangeName(toExchangeName) {
+			return
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -195,7 +205,13 @@ func (s *ChargerStore) ApplyCharge(fromB58, toB58 string, toIsExchange bool, toE
 		// exchange NAME replaces any prior backup (mirrors db.go's single
 		// BackupAddress field), so drop a stale address backup first to keep
 		// the two side maps mutually exclusive.
-		curName := s.names[cc.exchangeIdx]
+		curName := strings.TrimSpace(s.names[cc.exchangeIdx])
+		if curName == "" {
+			cc.exchangeIdx = s.internName(toExchangeName)
+			s.chargers[key] = cc
+			s.dirty[key] = struct{}{}
+			return
+		}
 		sameExchange := strings.EqualFold(toExchangeName, curName) || common.IsSameExchange(toExchangeName, curName)
 		if !sameExchange {
 			delete(s.addrBackups, key)
@@ -651,8 +667,15 @@ func (s *ChargerStore) refreshLocked(resolve func(string) string, isExchange fun
 		// charger would leave it with no backup and risk accidental un-faking on
 		// a future name normalization.
 		if bk, ok := s.addrBackups[key]; ok {
-			if exName, isEx := isExchange(bk); isEx {
-				if !strings.EqualFold(exName, s.names[cc.exchangeIdx]) {
+			if exName, isEx := isExchange(bk); isEx && strings.TrimSpace(exName) != "" {
+				curName := strings.TrimSpace(s.names[cc.exchangeIdx])
+				if curName == "" {
+					if !cc.isFake {
+						cc.exchangeIdx = s.internName(exName)
+						delete(s.addrBackups, key)
+						changed = true
+					}
+				} else if !strings.EqualFold(exName, curName) && !common.IsSameExchange(exName, curName) {
 					if !cc.isFake {
 						cc.isFake = true
 						changed = true

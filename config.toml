@@ -22,11 +22,37 @@
 [onchain_monitor]
   enabled = false
   slack_webhook = "" # empty means fallback to net.warning_webhook
+  security_slack_webhook = "" # dedicated webhook for security monitors; empty falls back to net.warning_webhook
   aiops_app_keys = "" # comma-separated AIOps app keys
   # When enabled, high-risk on-chain activity is always monitored.
   stake_threshold_trx = 100000000
   trx_transfer_threshold_trx = 0
   usdt_transfer_threshold_usdt = 0
+
+  # AccountPermissionUpdateContract monitoring (opt-in; watches EOAs/multisigs, not contract addresses by default)
+  permission_update_enabled = false
+  permission_watch_exchanges = true
+  permission_watch_tokens = false
+  permission_watch_defi = false
+  permission_watch_addresses = [
+    # ["T...", "Controller / Admin / Multisig Label"],
+  ]
+
+  # Proxy upgrade events monitoring (opt-in)
+  proxy_upgrade_enabled = false
+  proxy_upgrade_watch_tokens = true
+  proxy_upgrade_watch_defi = true
+  proxy_upgrade_contracts = [
+    # ["T...", "Custom Proxy Label"],
+  ]
+
+  # DeFi flashloan + high-frequency SunSwap V1 swap monitoring (opt-in)
+  defi_flashloan_v1_enabled = false
+  defi_flashloan_contracts = [
+    ["TVjuTE3V5bMVdpfNhid8kD2v35T2k1u1Br", "SunSwap V4 PoolManager"],
+  ]
+  defi_v1_swap_threshold = 8
+  defi_alert_cooldown_sec = 600
 [log]
   log_path = "logs"
   log_file = "app.log"
@@ -67,7 +93,7 @@
     ["TR3DLthpnDdCGabhVDbD3VMsiJoCXY3bZd", "LTC"],
     ["TXWkP3jLBqRGojUih1ShzNyDaN5Csnebok", "WETH"],
     ["TPFqcBAaaUMCSVRCqPaQ9QnzKhmuoLR6Rc", "USD1"],
-    ["TFptbWaARrWTX5Yvy3gNGSLm8BmhPx82Bt", "WBT"],
+    ["TFptbWaARrWTX5Yvy3gNG5Lm8BmhPx82Bt", "WBT"],
     ["TGBfBt6Y2Dm3RHdNpZAdqywBsvfdysf834", "REAL"],
     ["TF8EjxT89LmcUNKV3fq55oeD5V44V7tjo2", "FMC"],
     ["TVj7RNVHy6thbM7BWdSe9G6gXwKhjhdNZS", "KLV"],

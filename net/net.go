@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,10 +48,46 @@ const (
 )
 
 var (
-	client     = resty.New()
-	gridClient = resty.New()
-	configs    *config.NetConfig
+	client      = resty.New()
+	gridClient  = resty.New()
+	slackClient = newSlackClient()
+	configs     *config.NetConfig
 )
+
+const (
+	slackRequestTimeout   = 10 * time.Second
+	slackMaxRetryAfter    = 10 * time.Second
+	slackErrorBodyMaxLen  = 300
+)
+
+func newSlackClient() *resty.Client {
+	return resty.New().
+		SetTimeout(slackRequestTimeout).
+		SetRetryCount(2).
+		SetRetryWaitTime(500 * time.Millisecond).
+		SetRetryMaxWaitTime(3 * time.Second).
+		AddRetryCondition(func(r *resty.Response, err error) bool {
+			return err != nil || (r != nil && (r.StatusCode() == http.StatusTooManyRequests || r.StatusCode() >= http.StatusInternalServerError))
+		}).
+		SetRetryAfter(func(_ *resty.Client, resp *resty.Response) (time.Duration, error) {
+			if resp == nil || resp.StatusCode() != http.StatusTooManyRequests {
+				return 0, nil
+			}
+			raw := strings.TrimSpace(resp.Header().Get("Retry-After"))
+			if raw == "" {
+				return 0, nil
+			}
+			secs, err := strconv.Atoi(raw)
+			if err != nil || secs <= 0 {
+				return 0, nil
+			}
+			delay := time.Duration(secs) * time.Second
+			if delay > slackMaxRetryAfter {
+				delay = slackMaxRetryAfter
+			}
+			return delay, nil
+		})
+}
 
 func Init(cfg *config.NetConfig) {
 	configs = cfg
@@ -77,29 +114,67 @@ func ReportToSlackWebhook(webhook, msg string) {
 }
 
 func ReportSlackMessageToWebhook(webhook string, msg SlackMessage) {
+	_ = ReportSlackMessageToWebhookWithResult(webhook, msg)
+}
+
+func ReportSlackMessageToWebhookWithResult(webhook string, msg SlackMessage) bool {
 	if webhook == "" {
 		zap.S().Warn("Slack webhook is empty, skip reporting")
-		return
+		return false
 	}
 
-	resp, err := client.R().SetBody(&msg).Post(webhook)
+	resp, err := slackClient.R().SetBody(&msg).Post(webhook)
 	if err != nil {
-		zap.S().Error(err)
-		return
+		zap.S().Errorf("Report to slack failed: %v", err)
+		return false
+	}
+	if resp.IsError() {
+		body := strings.TrimSpace(resp.String())
+		if len(body) > slackErrorBodyMaxLen {
+			body = body[:slackErrorBodyMaxLen]
+		}
+		zap.S().Errorf("Report to slack returned HTTP %d: %s", resp.StatusCode(), body)
+		return false
 	}
 
 	zap.S().Infof("Report to slack: %s", resp)
+	return true
 }
 
 func ReportOnChainMonitorToSlack(webhook, msg string) {
 	ReportOnChainMonitorMessageToSlack(webhook, SlackMessage{Text: msg})
 }
 
+const personalSlackMention = "<@U01DFGWQ2JK>"
+
 func ReportOnChainMonitorMessageToSlack(webhook string, msg SlackMessage) {
+	_ = ReportOnChainMonitorMessageToSlackWithResult(webhook, msg)
+}
+
+func ReportOnChainMonitorMessageToSlackWithResult(webhook string, msg SlackMessage) bool {
 	if webhook == "" && configs != nil {
 		webhook = configs.WarningWebhook
 	}
-	ReportSlackMessageToWebhook(webhook, msg)
+	return ReportSlackMessageToWebhookWithResult(webhook, msg)
+}
+
+func ReportOnChainMonitorPersonalMessageToSlack(webhook string, msg SlackMessage) {
+	_ = ReportOnChainMonitorPersonalMessageToSlackWithResult(webhook, msg)
+}
+
+func ReportOnChainMonitorPersonalMessageToSlackWithResult(webhook string, msg SlackMessage) bool {
+	return ReportOnChainMonitorMessageToSlackWithResult(webhook, withSlackPersonalMention(msg))
+}
+
+func withSlackPersonalMention(msg SlackMessage) SlackMessage {
+	msg.Text = strings.TrimSpace(msg.Text + " " + personalSlackMention)
+	if len(msg.Blocks) > 0 {
+		msg.Blocks = append(append([]SlackBlock(nil), msg.Blocks...), SlackBlock{
+			Type: "section",
+			Text: &SlackTextObject{Type: "mrkdwn", Text: personalSlackMention},
+		})
+	}
+	return msg
 }
 
 func withSlackChannelMention(msg SlackMessage) SlackMessage {
@@ -113,7 +188,7 @@ func withSlackChannelMention(msg SlackMessage) SlackMessage {
 
 func ReportWarningToSlack(msg string, atMe bool) {
 	if atMe {
-		msg += " <@U01DFGWQ2JK>"
+		msg += " " + personalSlackMention
 	}
 	ReportWarningMessageToSlack(SlackMessage{Text: msg})
 }

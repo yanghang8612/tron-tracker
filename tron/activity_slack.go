@@ -63,6 +63,10 @@ func formatTronTxURL(txHash string) string {
 	return fmt.Sprintf(":clippy:<https://tronscan.io/#/transaction/%s|TxHash>", txHash)
 }
 
+func formatTronAddressURL(address, label string) string {
+	return fmt.Sprintf("<https://tronscan.io/#/address/%s|%s>", address, label)
+}
+
 func alertBlocks(title string, fields, contextElements []net.SlackTextObject) []net.SlackBlock {
 	blocks := []net.SlackBlock{
 		headerBlock(title),
@@ -72,6 +76,16 @@ func alertBlocks(title string, fields, contextElements []net.SlackTextObject) []
 		blocks = append(blocks, contextBlock(contextElements...))
 	}
 	return blocks
+}
+
+func sectionTextBlock(text string) net.SlackBlock {
+	return net.SlackBlock{
+		Type: "section",
+		Text: &net.SlackTextObject{
+			Type: "mrkdwn",
+			Text: text,
+		},
+	}
 }
 
 func headerBlock(text string) net.SlackBlock {
@@ -107,11 +121,36 @@ func slackFields(fields []activityField) []net.SlackTextObject {
 	return objects
 }
 
+const maxSlackFieldRunes = 1950
+
 func mrkdwnField(label, value string) net.SlackTextObject {
 	return net.SlackTextObject{
 		Type: "mrkdwn",
-		Text: fmt.Sprintf("*%s*\n%s", label, value),
+		Text: truncateRunes(fmt.Sprintf("*%s*\n%s", label, value), maxSlackFieldRunes),
 	}
+}
+
+var slackMrkdwnEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+)
+
+var slackCodeSanitizer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	"`", "'",
+	"\r", " ",
+	"\n", " ",
+)
+
+func escapeSlackMrkdwn(s string) string {
+	return slackMrkdwnEscaper.Replace(s)
+}
+
+func sanitizeSlackCode(s string) string {
+	return slackCodeSanitizer.Replace(s)
 }
 
 func contextElements(firstTxID, lastTxID string) []net.SlackTextObject {

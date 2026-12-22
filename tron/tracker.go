@@ -44,7 +44,26 @@ type transferData struct {
 	Amount modeltypes.BigInt
 }
 
-func NewTracker(db *database.RawDB, monitorCfg *config.OnChainMonitorConfig) *Tracker {
+func NewTracker(
+	db *database.RawDB,
+	monitorCfg *config.OnChainMonitorConfig,
+	defiCfg *config.DeFiConfig,
+	validTokens [][]string,
+) *Tracker {
+	var exchangeLookup ExchangeLookup
+	if db != nil {
+		exchangeLookup = func(addr string) (string, bool) {
+			ex := db.GetExchange(addr)
+			if ex == nil {
+				return "", false
+			}
+			if ex.OriginName != "" && !strings.EqualFold(ex.OriginName, ex.Name) {
+				return fmt.Sprintf("Exchange: %s (%s)", ex.Name, ex.OriginName), true
+			}
+			return "Exchange: " + ex.Name, true
+		}
+	}
+
 	return &Tracker{
 		db: db,
 
@@ -56,7 +75,11 @@ func NewTracker(db *database.RawDB, monitorCfg *config.OnChainMonitorConfig) *Tr
 
 		filters: make(map[string]chan<- types.Log),
 
-		activityMonitor: NewActivityMonitor(monitorCfg),
+		activityMonitor: NewActivityMonitorWithDeps(monitorCfg, ActivityMonitorDeps{
+			DeFi:           defiCfg,
+			ValidTokens:    validTokens,
+			ExchangeLookup: exchangeLookup,
+		}),
 
 		blockNumAtLastCheck: db.GetLastTrackedBlockNum(),
 
@@ -76,6 +99,7 @@ func (t *Tracker) Start() {
 func (t *Tracker) Stop() {
 	close(t.quitCh)
 	t.loopWG.Wait()
+	t.activityMonitor.Close()
 }
 
 func (t *Tracker) IsTracking() bool {
@@ -259,6 +283,7 @@ func (t *Tracker) doTrackBlock() {
 		transactions = append(transactions, txToDB)
 
 		if !t.isCatching {
+			calledContract := calledContractAddress(tx, txToDB.Name)
 			t.activityMonitor.ReportExecutionTimeout(txInfoList[idx], block.BlockHeader.RawData.Number, uint16(idx))
 			t.activityMonitor.ReportProposalCreate(tx, block.BlockHeader.RawData.Number, uint16(idx), txInfoList[idx].ID)
 			t.activityMonitor.ReportCreateSmartContractHashFields(
@@ -267,13 +292,32 @@ func (t *Tracker) doTrackBlock() {
 				uint16(idx),
 				txInfoList[idx].ID,
 			)
+			t.activityMonitor.ReportPermissionUpdate(
+				tx,
+				txInfoList[idx],
+				block.BlockHeader.RawData.Number,
+				uint16(idx),
+			)
+			t.activityMonitor.ReportProxyUpgrades(
+				tx,
+				txInfoList[idx],
+				block.BlockHeader.RawData.Number,
+				uint16(idx),
+			)
+			t.activityMonitor.ReportDeFiFlashloanV1Swap(
+				tx,
+				txInfoList[idx],
+				block.BlockHeader.RawData.Number,
+				uint16(idx),
+				calledContract,
+			)
 			t.activityMonitor.ReportIfLarge(txToDB, txInfoList[idx].ID)
 			t.activityMonitor.ReportSuicideWithStake2(
 				txInfoList[idx].InternalTxs,
 				block.BlockHeader.RawData.Number,
 				uint16(idx),
 				txInfoList[idx].ID,
-				calledContractAddress(tx, txToDB.Name),
+				calledContract,
 			)
 		}
 

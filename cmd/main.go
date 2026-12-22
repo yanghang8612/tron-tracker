@@ -30,7 +30,7 @@ func main() {
 
 	updater := google.NewUpdater(db, &cfg.PPT)
 
-	tracker := tron.NewTracker(db, &cfg.OnChainMonitor)
+	tracker := tron.NewTracker(db, &cfg.OnChainMonitor, &cfg.DeFi, cfg.DB.ValidTokens)
 
 	apiSrv := api.New(db, updater, &cfg.Server, &cfg.DeFi)
 	apiSrv.Start()

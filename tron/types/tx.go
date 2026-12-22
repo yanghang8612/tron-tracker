@@ -1,6 +1,12 @@
 package types
 
+type TransactionRet struct {
+	Ret         string `json:"ret"`
+	ContractRet string `json:"contractRet"`
+}
+
 type Transaction struct {
+	Ret     []TransactionRet `json:"ret"`
 	RawData struct {
 		Contract []struct {
 			Parameter struct {
@@ -163,13 +169,18 @@ type Log struct {
 	ID      string   `json:"-"`
 }
 
+type InternalCallValue struct {
+	CallValue int64 `json:"callValue"`
+}
+
 type InternalTx struct {
-	From       string `json:"caller_address"`
-	To         string `json:"transferTo_address"`
-	Note       string `json:"note"`
-	Rejected   bool   `json:"rejected"`
-	Data       string `json:"data"`
-	EnergyUsed int64  `json:"energyUsed"`
+	From          string              `json:"caller_address"`
+	To            string              `json:"transferTo_address"`
+	Note          string              `json:"note"`
+	Rejected      bool                `json:"rejected"`
+	Data          string              `json:"data"`
+	EnergyUsed    int64               `json:"energyUsed"`
+	CallValueInfo []InternalCallValue `json:"callValueInfo"`
 }
 
 type TransactionInfo struct {

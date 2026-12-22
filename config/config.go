@@ -38,10 +38,27 @@ type NetConfig struct {
 type OnChainMonitorConfig struct {
 	Enabled                   bool   `toml:"enabled"`
 	SlackWebhook              string `toml:"slack_webhook"`
+	SecuritySlackWebhook      string `toml:"security_slack_webhook"`
 	AIOpsAppKeys              string `toml:"aiops_app_keys"`
 	StakeThresholdTRX         int64  `toml:"stake_threshold_trx"`
 	TRXTransferThresholdTRX   int64  `toml:"trx_transfer_threshold_trx"`
 	USDTTransferThresholdUSDT int64  `toml:"usdt_transfer_threshold_usdt"`
+
+	PermissionUpdateEnabled  bool       `toml:"permission_update_enabled"`
+	PermissionWatchExchanges *bool      `toml:"permission_watch_exchanges"`
+	PermissionWatchTokens    *bool      `toml:"permission_watch_tokens"`
+	PermissionWatchDeFi      *bool      `toml:"permission_watch_defi"`
+	PermissionWatchAddresses [][]string `toml:"permission_watch_addresses"`
+
+	ProxyUpgradeEnabled     bool       `toml:"proxy_upgrade_enabled"`
+	ProxyUpgradeWatchTokens *bool      `toml:"proxy_upgrade_watch_tokens"`
+	ProxyUpgradeWatchDeFi   *bool      `toml:"proxy_upgrade_watch_defi"`
+	ProxyUpgradeContracts   [][]string `toml:"proxy_upgrade_contracts"`
+
+	DeFiFlashloanV1Enabled bool       `toml:"defi_flashloan_v1_enabled"`
+	DeFiFlashloanContracts [][]string `toml:"defi_flashloan_contracts"`
+	DeFiV1SwapThreshold    int        `toml:"defi_v1_swap_threshold"`
+	DeFiAlertCooldownSec   int        `toml:"defi_alert_cooldown_sec"`
 }
 
 type LogConfig struct {

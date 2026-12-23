@@ -735,6 +735,34 @@ func absInt64(value int64) int64 {
 	return value
 }
 
+func (u *Updater) getTransferFees(startDate time.Time, days int) *models.TransferFeeStatistic {
+	if u.db != nil {
+		stat, err := u.db.GetTransferFeeAverageByDateDays(startDate, days)
+		if err != nil {
+			u.logger.Warnf("Failed to query local transfer fee statistics: %v", err)
+		} else if stat != nil && stat.HasData() {
+			return stat
+		}
+	}
+	if remote := net.GetFees(startDate, days); len(remote) > 0 {
+		return &models.TransferFeeStatistic{
+			TronLowPrice:       remote["tronLowPrice"],
+			TronHighPrice:      remote["tronHighPrice"],
+			EthLowPrice:        remote["ethLowPrice"],
+			EthHighPrice:       remote["ethHighPrice"],
+			BscLowPrice:        remote["bscLowPrice"],
+			BscHighPrice:       remote["bscHighPrice"],
+			PolygonLowPrice:    remote["polygonLowPrice"],
+			PolygonHighPrice:   remote["polygonHighPrice"],
+			AvalancheLowPrice:  remote["avalancheLowPrice"],
+			AvalancheHighPrice: remote["avalancheHighPrice"],
+			SolanaLowPrice:     remote["solanaLowPrice"],
+			SolanaHighPrice:    remote["solanaHighPrice"],
+		}
+	}
+	return &models.TransferFeeStatistic{}
+}
+
 func (u *Updater) updateChainData(page *slides.Page, startDate time.Time) {
 	reqs := make([]*slides.Request, 0)
 
@@ -743,13 +771,13 @@ func (u *Updater) updateChainData(page *slides.Page, startDate time.Time) {
 	burnPercent := 1.0 - (float64(usdtStats.EnergyUsage)+float64(usdtStats.EnergyOriginUsage))/float64(usdtStats.EnergyTotal)
 
 	fees := make([]string, 0)
-	allFees := net.GetFees(startDate, 7)
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["tronLowPrice"]))
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["tronHighPrice"]))
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["tronLowPrice"]*burnPercent))
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["tronHighPrice"]*burnPercent))
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["ethLowPrice"]))
-	fees = append(fees, fmt.Sprintf("$%.3f", allFees["ethHighPrice"]))
+	allFees := u.getTransferFees(startDate, 7)
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.TronLowPrice))
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.TronHighPrice))
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.TronLowPrice*burnPercent))
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.TronHighPrice*burnPercent))
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.EthLowPrice))
+	fees = append(fees, fmt.Sprintf("$%.3f", allFees.EthHighPrice))
 
 	feeText := extractText(page.PageElements[4])
 	feeObjectId := page.PageElements[4].ObjectId

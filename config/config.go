@@ -26,13 +26,21 @@ type ServerConfig struct {
 
 type NetConfig struct {
 	FullNode           string `toml:"full_node"`
-	FeeNode            string `toml:"fee_node"`
+	FeeNode            string `toml:"fee_node"` // deprecated: replaced by native [transfer_fee]
 	TronlinkWebhook    string `toml:"tronlink_webhook"`
 	WarningWebhook     string `toml:"warning_webhook"`
 	NotifierWebhook    string `toml:"notifier_webhook"`
 	CMCApiKey          string `toml:"cmc_api_key"`
 	TronGridApiKey     string `toml:"tron_grid_api_key"`
 	AlphaVantageApiKey string `toml:"alpha_vantage_api_key"`
+}
+
+type TransferFeeConfig struct {
+	Enabled         bool   `toml:"enabled"`
+	EtherScanAPIKey string `toml:"etherscan_api_key"`
+	OwlracleAPIKey  string `toml:"owlracle_api_key"`
+	SlackWebhook    string `toml:"slack_webhook"`
+	ReportAtStart   bool   `toml:"report_at_start"`
 }
 
 type OnChainMonitorConfig struct {
@@ -95,6 +103,7 @@ type Config struct {
 	PPT            PPTConfig            `toml:"ppt"`
 	Server         ServerConfig         `toml:"server"`
 	Net            NetConfig            `toml:"net"`
+	TransferFee    TransferFeeConfig    `toml:"transfer_fee"`
 	OnChainMonitor OnChainMonitorConfig `toml:"onchain_monitor"`
 	Log            LogConfig            `toml:"log"`
 	DB             DBConfig             `toml:"database"`

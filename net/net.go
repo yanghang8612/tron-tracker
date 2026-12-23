@@ -576,8 +576,12 @@ func GetTokenListings() (string, []*models.TokenListingStatistic, error) {
 }
 
 func GetFees(startDate time.Time, days int) map[string]float64 {
+	if configs == nil || strings.TrimSpace(configs.FeeNode) == "" {
+		return nil
+	}
+
 	resp, err := client.R().Get(fmt.Sprintf("%s/transfer_fee?start_date=%s&days=%d",
-		configs.FeeNode, startDate.Format("060102"), days))
+		strings.TrimRight(configs.FeeNode, "/"), startDate.Format("060102"), days))
 
 	if err != nil {
 		zap.S().Error(err)

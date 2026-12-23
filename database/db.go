@@ -145,6 +145,11 @@ func New(cfg *config.DBConfig) *RawDB {
 		panic(dbErr)
 	}
 
+	dbErr = db.AutoMigrate(&models.TransferFeeStatistic{})
+	if dbErr != nil {
+		panic(dbErr)
+	}
+
 	// Compact read model for resource ranking endpoints. Finalized days are
 	// populated automatically by flushDailyStats; cmd/resource-backfill handles
 	// historical ranges. The completion table keeps reads on canonical daily

@@ -111,6 +111,30 @@ func main() {
 			return volumeBot.DoTokenListingStatistics()
 		}))
 
+	if cfg.TransferFee.Enabled {
+		_, err = c.AddFunc("0 */2 * * * *", wrapper(func() error {
+			return db.DoTransferFeeStatistics(&cfg.TransferFee)
+		}))
+		if err != nil {
+			zap.S().Fatalf("schedule transfer fee sampling: %v", err)
+		}
+
+		_, err = c.AddFunc("CRON_TZ=Asia/Shanghai 30 0 2 * * *", wrapper(func() error {
+			return db.ReportTransferFee(&cfg.TransferFee)
+		}))
+		if err != nil {
+			zap.S().Fatalf("schedule transfer fee daily report: %v", err)
+		}
+
+		if cfg.TransferFee.ReportAtStart {
+			go func() {
+				if err := db.ReportTransferFee(&cfg.TransferFee); err != nil {
+					zap.S().Errorf("report transfer fee at start failed: %v", err)
+				}
+			}()
+		}
+	}
+
 	_, _ = c.AddFunc("0 */10 * * * *",
 		wrapper(func() error {
 			tracker.Report()

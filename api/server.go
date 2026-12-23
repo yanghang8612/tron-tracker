@@ -117,6 +117,7 @@ func (s *Server) Start() {
 	s.router.GET("/type_fee_stats", s.typeFeeStats)
 	s.router.GET("/addr_activity_stats", s.addrActivityStats)
 	s.router.GET("/collect_energy_providers", s.collectEnergyProviders)
+	s.router.GET("/transfer_fee", s.transferFee)
 
 	s.router.GET("/", s.lastTrackedBlockNumber)
 	s.router.GET("/last-tracked-block-num", s.lastTrackedBlockNumber)

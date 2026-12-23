@@ -15,6 +15,9 @@ func TestLoadConfigFromParsesOnChainMonitorFields(t *testing.T) {
 	if mon.Enabled {
 		t.Error("default enabled = true, want false")
 	}
+	if cfg.TransferFee.Enabled || cfg.TransferFee.ReportAtStart {
+		t.Errorf("transfer_fee flags should default false in repo config.toml: %+v", cfg.TransferFee)
+	}
 	if mon.PermissionUpdateEnabled || mon.ProxyUpgradeEnabled || mon.DeFiFlashloanV1Enabled {
 		t.Errorf("opt-in monitor flags should default false in repo config.toml: %+v", mon)
 	}

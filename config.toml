@@ -12,13 +12,19 @@
   http_port = 8080
 [net]
   full_node = "https://api.trongrid.io"
-  fee_node = "...(your fee node)..."
+  fee_node = "" # deprecated: native [transfer_fee] module replaces external psm fee_node
   tronlink_webhook = "...(your tronlink slack webhook url)..."
   warning_webhook = "...(your warning slack webhook url)..."
   notifier_webhook = "...(your notifier slack webhook url)..."
   cmc_api_key = "...(your cmc api key)..."
   tron_grid_api_key = "...(your tron grid api key)..."
   alpha_vantage_api_key = "...(your alpha vantage api key)..."
+[transfer_fee]
+  enabled = false
+  etherscan_api_key = ""
+  owlracle_api_key = ""
+  slack_webhook = "" # empty skips daily/weekly fee Slack report
+  report_at_start = false
 [onchain_monitor]
   enabled = false
   slack_webhook = "" # empty means fallback to net.warning_webhook
